@@ -1,32 +1,37 @@
-//
-//  overtoneApp.swift
-//  overtone
-//
-//  Created by z wy on 2026/11/30.
-//
-
 import SwiftUI
-import SwiftData
 
 @main
-struct overtoneApp: App {
-    var sharedModelContainer: ModelContainer = {
-        let schema = Schema([
-            Item.self,
-        ])
-        let modelConfiguration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: false)
-
-        do {
-            return try ModelContainer(for: schema, configurations: [modelConfiguration])
-        } catch {
-            fatalError("Could not create ModelContainer: \(error)")
-        }
-    }()
+struct OvertoneApp: App {
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var model = AppModel()
+    #if os(iOS)
+    @State private var refreshExternalFolders = false
+    #endif
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            ContentView(model: model)
+                .task { await model.start() }
+                .onChange(of: scenePhase) {
+                    #if os(iOS)
+                    if scenePhase == .background { refreshExternalFolders = true }
+                    if scenePhase == .active, refreshExternalFolders {
+                        refreshExternalFolders = false
+                        model.refreshExternalFolders()
+                    }
+                    #endif
+                    if scenePhase == .active { Task { await model.refreshCloudAccount() } }
+                }
+                #if os(iOS)
+                .onAppear { model.playback.observeAudioSession() }
+                #endif
         }
-        .modelContainer(sharedModelContainer)
+        #if os(macOS)
+        MenuBarExtra("Overtone", systemImage: "music.note") {
+            PlayerBar(model: model)
+                .frame(width: 340)
+        }
+        .menuBarExtraStyle(.window)
+        #endif
     }
 }

@@ -2,9 +2,23 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>UIBackgroundModes</key>
-	<array>
-		<string>remote-notification</string>
-	</array>
+    <key>NSAppleMusicUsageDescription</key>
+    <string>Connect your Apple Music library and play songs in Overtone.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Connect to WebDAV folders and Plex servers on your local network.</string>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
+    <key>OvertoneCloudContainer</key>
+    <string>$(OVERTONE_CLOUD_CONTAINER)</string>
+    <key>OvertoneMetadataContact</key>
+    <string>$(OVERTONE_METADATA_CONTACT)</string>
+    <key>UIBackgroundModes</key>
+    <array>
+        <string>audio</string>
+        <string>remote-notification</string>
+    </array>
 </dict>
 </plist>
