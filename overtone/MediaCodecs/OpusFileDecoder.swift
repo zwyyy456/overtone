@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import OvertoneCore
 import OvertoneOpus
 
 // libopusfile and the converter are used synchronously by FileDecoder's serial worker.
@@ -105,7 +106,7 @@ final class OpusFileDecoder: @unchecked Sendable {
         self.downmix = downmix
         self.remainingOutputFrames = outputFrames
         self.format = FileDecoder.Format(sampleRate: outputRate, channels: UInt32(channels), duration: duration,
-            codec: "Opus", metadata: metadata, loudness: Self.loudness(stream, links: linkCount))
+            sourceSampleRate: Self.sampleRate, codec: "Opus", hasGaplessTiming: true, metadata: metadata, loudness: Self.loudness(stream, links: linkCount))
         opened = true
     }
 

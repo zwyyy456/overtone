@@ -1,12 +1,16 @@
 import AVFoundation
 import Foundation
+import OvertoneCore
 import MusicKit
 import Observation
 import OSLog
+#if os(macOS)
+import AppKit
+#endif
 
 @MainActor @Observable
 final class PlaybackCoordinator {
-    enum Repeat: String, CaseIterable { case off, all, one }
+    typealias Repeat = PlaybackQueueState.RepeatMode
 
     private let native = NativePlayback()
     private let music = MusicPlayback()
@@ -15,6 +19,7 @@ final class PlaybackCoordinator {
     private let resolve: (SourceItemRef) async throws -> PlaybackPlan
     private let musicSource: (UUID) -> Bool
     private let log = Logger(subsystem: "tech.hyperseek.overtone", category: "playback")
+    private let queuePersistence = AsyncStream<PlaybackQueueState>.makeStream(bufferingPolicy: .bufferingNewest(1))
     @ObservationIgnored private var transition: Task<Void, Never>?
     @ObservationIgnored private var monitor: Task<Void, Never>?
     @ObservationIgnored private var lookahead: Task<Void, Never>?
@@ -35,6 +40,7 @@ final class PlaybackCoordinator {
     private(set) var current: QueueEntry?
     private(set) var position: Double = 0
     private(set) var duration: Double = 0
+    private(set) var decodedFileDuration: Double?
     private(set) var intent: PlaybackIntent = .pause
     private(set) var phase: PlaybackPhase = .idle
     private(set) var error: String?
@@ -42,11 +48,13 @@ final class PlaybackCoordinator {
     private(set) var shuffle = false
     var repeatMode: Repeat = .off {
         didSet {
+            guard repeatMode != oldValue else { return }
             if engine == .appleMusic, let current, (oldValue == .one) != (repeatMode == .one) {
                 begin(current, at: position)
             } else if engine == .native {
                 refreshNativeSuccessor()
             }
+            checkpointQueue()
         }
     }
     private(set) var loudnessMode = LoudnessMode(rawValue: UserDefaults.standard.string(forKey: "nativeLoudnessMode") ?? "") ?? .track
@@ -61,7 +69,12 @@ final class PlaybackCoordinator {
         }
     }
 
-    var eq: [Float] = [0, 0, 0] { didSet { native.setEQ(eq) } }
+    var eq: [Float] = [0, 0, 0] {
+        didSet {
+            native.setEQ(eq)
+            if engine == .native && ready { updateNativeFormat() }
+        }
+    }
 
     #if os(macOS)
     var nativeVolume = 1.0 { didSet { native.setVolume(Float(nativeVolume)) } }
@@ -75,27 +88,81 @@ final class PlaybackCoordinator {
         native.loudnessMode = loudnessMode
     }
 
-    #if os(iOS)
-    private var sessionObservers: [NSObjectProtocol] = []
+    private var audioObservers: [NSObjectProtocol] = []
 
-    func observeAudioSession() {
-        guard sessionObservers.isEmpty else { return }
-        let center = NotificationCenter.default
-        sessionObservers = [
-            center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] notification in
+    private var audioNotificationCenter: NotificationCenter {
+        #if os(macOS)
+        NSWorkspace.shared.notificationCenter
+        #else
+        .default
+        #endif
+    }
+
+    isolated deinit {
+        queuePersistence.continuation.finish()
+        for observer in audioObservers { audioNotificationCenter.removeObserver(observer) }
+    }
+
+    func observeAudioEnvironment() {
+        guard audioObservers.isEmpty else { return }
+        let center = audioNotificationCenter
+        #if os(macOS)
+        audioObservers = [center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: nil) { [weak self] _ in
+            Task { @MainActor in self?.recoverNativeOutput() }
+        }]
+        #else
+        audioObservers = [
+            center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: nil) { [weak self] notification in
                 guard let value = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                       let type = AVAudioSession.InterruptionType(rawValue: value) else { return }
                 let options = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
-                MainActor.assumeIsolated { self?.interruption(type, options: options) }
+                Task { @MainActor in self?.interruption(type, options: options) }
             },
-            center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] notification in
-                guard notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt ==
-                    AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue else { return }
-                MainActor.assumeIsolated {
-                    if self?.engine == .native { self?.pause() }
-                }
+            center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { [weak self] notification in
+                guard let value = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                      let reason = AVAudioSession.RouteChangeReason(rawValue: value) else { return }
+                Task { @MainActor in self?.routeChanged(reason) }
+            },
+            center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: nil) { [weak self] _ in
+                Task { @MainActor in self?.mediaServicesReset() }
             }
         ]
+        #endif
+    }
+
+    #if os(iOS)
+    private func routeChanged(_ reason: AVAudioSession.RouteChangeReason) {
+        guard engine == .native else { return }
+        switch reason {
+        case .oldDeviceUnavailable:
+            pause()
+            recoverNativeOutput()
+        case .newDeviceAvailable, .routeConfigurationChange, .override:
+            recoverNativeOutput()
+        default: break
+        }
+    }
+
+    private func mediaServicesReset() {
+        interrupted = false
+        if engine == .native, current != nil {
+            position = nativeRecoveryPosition
+            generation += 1
+            transition?.cancel()
+            monitor?.cancel()
+            monitor = nil
+            lookahead?.cancel()
+            lookahead = nil
+            nativeTarget = nil
+            nowPlaying.release()
+            ready = false
+            intent = .pause
+            format = nil
+            error = nil
+            setPhase(.paused)
+        }
+        native.resetAudioObjects()
+        native.setEQ(eq)
     }
 
     private func interruption(_ type: AVAudioSession.InterruptionType, options: UInt) {
@@ -110,15 +177,52 @@ final class PlaybackCoordinator {
             guard interrupted else { return }
             interrupted = false
             guard engine == .native else { return }
-            if intent == .play && AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume) {
-                resume()
-            } else {
-                pause()
-            }
+            if !AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume) { pause() }
+            recoverNativeOutput()
         @unknown default: break
         }
     }
     #endif
+
+    private var nativeRecoveryPosition: Double {
+        min(duration, max(position, native.position))
+    }
+
+    private func recoverNativeOutput() {
+        #if os(iOS)
+        guard !interrupted else { return }
+        #endif
+        guard engine == .native, ready, let current else { return }
+        begin(current, at: nativeRecoveryPosition)
+    }
+
+    var queueChanges: AsyncStream<PlaybackQueueState> { queuePersistence.stream }
+
+    func restoreQueue(_ state: PlaybackQueueState) {
+        guard queue.isEmpty else { return }
+        orderedQueue = state.entries
+        if let shuffledOrder = state.shuffledOrder {
+            let entriesByID = Dictionary(state.entries.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            queue = shuffledOrder.compactMap { entriesByID[$0] }
+            shuffle = true
+        } else {
+            queue = state.entries
+        }
+        if let id = state.currentID, let entry = queue.first(where: { $0.id == id }) {
+            current = entry
+            position = state.position
+            duration = state.duration
+            setPhase(.paused)
+        }
+        repeatMode = state.repeatMode
+    }
+
+    func checkpointQueue() {
+        queuePersistence.continuation.yield(PlaybackQueueState(
+            entries: orderedQueue, shuffledOrder: shuffle ? queue.map(\.id) : nil,
+            currentID: current?.id, position: position, duration: duration, repeatMode: repeatMode
+        ))
+    }
 
     func replace(with entries: [QueueEntry], at index: Int) {
         guard entries.indices.contains(index) else { return }
@@ -133,6 +237,7 @@ final class PlaybackCoordinator {
         orderedQueue.append(entry)
         refreshNativeSuccessor()
         refreshMusicWindow()
+        checkpointQueue()
     }
 
     func toggleShuffle() {
@@ -144,6 +249,7 @@ final class PlaybackCoordinator {
         }
         if engine == .appleMusic, let current { begin(current, at: position) }
         else { refreshNativeSuccessor() }
+        checkpointQueue()
     }
 
     func select(_ entry: QueueEntry) {
@@ -160,11 +266,18 @@ final class PlaybackCoordinator {
             if let first = queue.first { select(first) }
             return
         }
-        if phase == .failed { begin(current, at: position); return }
+        if phase == .failed || (!ready && phase == .paused) {
+            begin(current, at: position)
+            return
+        }
         guard ready, transition == nil else { return }
         if engine == .native {
-            do { try native.play(); setPhase(.playing); publish() }
-            catch { fail(error) }
+            do {
+                try native.play()
+                updateNativeFormat()
+                setPhase(.playing)
+                publish()
+            } catch { fail(error) }
         } else {
             pendingMusicIntent = .play
             let expected = generation
@@ -191,14 +304,22 @@ final class PlaybackCoordinator {
             music.pause()
         }
         if ready { setPhase(.paused); publish() }
+        checkpointQueue()
     }
 
     func toggle() { intent == .play ? pause() : resume() }
 
     func seek(_ time: Double) {
         guard let current, time.isFinite else { return }
+        let target = FileDecoder.seekPosition(time, duration: duration)
+        if engine == nil, phase == .paused {
+            position = target
+            checkpointQueue()
+            return
+        }
         setPhase(.seeking)
-        begin(current, at: FileDecoder.seekPosition(time, duration: duration))
+        begin(current, at: target,
+              reusingRemote: native.remoteResource(for: current.id))
     }
 
     func next() { advance(automatic: false) }
@@ -222,12 +343,15 @@ final class PlaybackCoordinator {
         current = nil
         position = 0
         duration = 0
+        decodedFileDuration = nil
         format = nil
         error = nil
         setPhase(.idle)
+        checkpointQueue()
     }
 
-    private func begin(_ entry: QueueEntry, at seconds: Double, canReopen: Bool = true) {
+    private func begin(_ entry: QueueEntry, at seconds: Double, canReopen: Bool = true,
+                       reusingRemote: RemoteBytes.Resource? = nil) {
         generation += 1
         let expected = generation
         let previous = transition
@@ -240,12 +364,16 @@ final class PlaybackCoordinator {
         ready = false
         wasMusicPlaying = false
         lastMusicStatus = nil
+        if current?.id != entry.id || !canReopen { decodedFileDuration = nil }
         current = entry
         position = seconds
         duration = entry.display.duration ?? 0
         error = nil
         format = nil
-        setPhase(engine == nil ? .resolving : .switching)
+        let nextPhase: PlaybackPhase = engine == nil ? .resolving : .switching
+        if phase == nextPhase { logPlaybackState() }
+        else { setPhase(nextPhase) }
+        checkpointQueue()
 
         transition = Task { [weak self] in
             await previous?.value
@@ -263,37 +391,44 @@ final class PlaybackCoordinator {
                     try Task.checkCancellation()
                     engine = .native
                     setPhase(.preparing)
+                    var canReopenCurrent = canReopen
                     try await native.prepare(resource, entryID: entry.id, at: seconds, generation: expected,
+                                             reusingRemote: reusingRemote,
                                              ended: { [weak self] in
                         guard self?.generation == expected else { return }
                         self?.advance(automatic: true)
-                    }, failed: { [weak self] error in
-                        guard self?.generation == expected else { return }
-                        self?.handleNativeReadFailure(error, canReopen: canReopen)
+                    }, failed: { [weak self] entryID, error in
+                        guard let self, generation == expected, current?.id == entryID else { return }
+                        handleNativeReadFailure(error, canReopen: canReopenCurrent)
                     }, buffering: { [weak self] buffering in
                         guard let self, generation == expected, ready, intent == .play else { return }
                         setPhase(buffering ? .buffering : .playing)
                         publish()
                     }, advanced: { [weak self] id in
                         guard self?.generation == expected else { return }
+                        canReopenCurrent = true
                         self?.didAdvanceNative(to: id)
+                    }, outputChanged: { [weak self] in
+                        self?.recoverNativeOutput()
                     })
                     try Task.checkCancellation()
                     duration = native.duration
+                    decodedFileDuration = native.fileDuration
                     position = native.position
-                    updateNativeFormat()
                     activateNowPlaying()
                     #if os(iOS)
                     if intent == .play, !interrupted { try native.play() }
                     #else
                     if intent == .play { try native.play() }
                     #endif
+                    updateNativeFormat()
                 case let .appleMusic(descriptor):
+                    engine = .appleMusic
+                    decodedFileDuration = nil
                     let first = (try await AppleMusicSource.song(descriptor), entry)
                     let songs = [first] + (try await resolveMusicFollowers(musicFollowers(after: entry.id, limit: 7)))
 
                     try Task.checkCancellation()
-                    engine = .appleMusic
                     defer { if Task.isCancelled { music.stop() } }
                     setPhase(.preparing)
                     try await music.prepare(songs, position: seconds)
@@ -336,12 +471,16 @@ final class PlaybackCoordinator {
     }
 
     private func activateNowPlaying() {
-        nowPlaying.activate(play: { [weak self] in self?.resume() },
-                            pause: { [weak self] in self?.pause() },
-                            toggle: { [weak self] in self?.toggle() },
-                            next: { [weak self] in self?.next() },
-                            previous: { [weak self] in self?.previous() },
-                            seek: { [weak self] in self?.seek($0) })
+        nowPlaying.activate { [weak self] command in
+            switch command {
+            case .play: self?.resume()
+            case .pause: self?.pause()
+            case .toggle: self?.toggle()
+            case .next: self?.next()
+            case .previous: self?.previous()
+            case let .seek(seconds): self?.seek(seconds)
+            }
+        }
     }
 
     private func startMonitor(_ expected: UInt64) {
@@ -408,6 +547,8 @@ final class PlaybackCoordinator {
             if intent == .play && phase == .playing { position = native.position }
         case .appleMusic:
             if music.hasUnmappedEntry { fail(LibraryError.unsupportedAudio); return }
+            let previousEntry = current?.id
+            let previousPhase = phase
             if let entry = music.current, current?.id != entry.id {
                 current = entry
                 duration = entry.display.duration ?? 0
@@ -439,6 +580,7 @@ final class PlaybackCoordinator {
                 return
             }
             if music.position.isFinite { position = max(0, music.position) }
+            if current?.id != previousEntry || (phase == .paused && phase != previousPhase) { checkpointQueue() }
             refreshMusicWindow()
         case nil: break
         }
@@ -496,17 +638,17 @@ final class PlaybackCoordinator {
         guard let entry = queue.first(where: { $0.id == id }) else { return }
         current = entry
         duration = native.duration
+        decodedFileDuration = native.fileDuration
         position = native.position
         updateNativeFormat()
         nativeTarget = nil
         publish()
         refreshNativeSuccessor()
+        checkpointQueue()
     }
 
     private func updateNativeFormat() {
-        let rate = native.sampleRate.formatted(.number.precision(.fractionLength(0)))
-        let codec = native.codec.map { " · " + $0 } ?? ""
-        format = "Native\(codec) · \(rate) Hz · \(native.channels) ch · Float32 PCM"
+        format = native.signalChain(eqEnabled: eq.contains { $0 != 0 })
     }
 
     private func stopNative() {
@@ -530,6 +672,7 @@ final class PlaybackCoordinator {
         stopMusic()
         nowPlaying.release()
         ready = false
+        decodedFileDuration = nil
         intent = .pause
         if let failure = failure as? PlaybackFailure {
             switch failure {
@@ -545,22 +688,36 @@ final class PlaybackCoordinator {
     }
 
     private func publish() {
-        if engine == .native, let current {
-            nowPlaying.publish(current, position: position, duration: duration, playing: phase == .playing)
+        if engine == .native {
+            nowPlaying.publish(PlaybackSnapshot(current: current, position: position, duration: duration, phase: phase))
         }
     }
 
     private func setPhase(_ next: PlaybackPhase) {
         guard phase != next else { return }
         phase = next
+        logPlaybackState()
+    }
+
+    private func logPlaybackState() {
         let entryID = current?.id.uuidString ?? "-"
-        log.debug("generation=\(self.generation) entry=\(entryID, privacy: .public) engine=\(self.engine?.rawValue ?? "-") phase=\(String(describing: next)) intent=\(String(describing: self.intent))")
+        let authority: String
+        if nowPlaying.ownsCommands { authority = "native" }
+        else if engine == .appleMusic && (ready || phase == .preparing) { authority = "musickit" }
+        else { authority = "none" }
+        log.debug("""
+            uptimeNS=\(DispatchTime.now().uptimeNanoseconds) generation=\(self.generation) entry=\(entryID, privacy: .public) \
+            engine=\(self.engine?.rawValue ?? "-", privacy: .public) phase=\(String(describing: self.phase), privacy: .public) \
+            intent=\(String(describing: self.intent), privacy: .public) authority=\(authority, privacy: .public)
+            """)
     }
 }
 
 func safeDescription(_ error: any Error) -> String {
     if let error = error as? LibraryError { return error.localizedDescription }
     if let error = error as? RangeResponse.Failure { return error.localizedDescription }
+    if let error = error as? WebDAVScanRequests.Backoff { return error.localizedDescription }
+    if case PlaybackFailure.needsAuthorization = error { return "Check the source credentials and connect again." }
     let error = error as NSError
     // Foundation and database descriptions can contain URLs and user data.
     return "The operation failed (\(error.domain) \(error.code))."

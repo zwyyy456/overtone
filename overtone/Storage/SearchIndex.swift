@@ -12,12 +12,16 @@ enum SearchAnalysis {
     ]
 
     static func matchPattern(_ search: String) -> String {
-        search.split { !$0.isLetter && !$0.isNumber }.map { term in
+        terms(in: search).map { term in
             let prefix = "\"\(term)\"*"
             guard term.count > 1, term.allSatisfy(isHan) else { return prefix }
             let phrase = bigrams(term).joined(separator: " ")
             return "({title artist album} : \(prefix) OR han_terms : \"\(phrase)\")"
         }.joined(separator: " AND ")
+    }
+
+    static func terms(in search: String) -> [Substring] {
+        search.split { !$0.isLetter && !$0.isNumber }
     }
 
     static func hanTerms(_ fields: [String]) -> String {

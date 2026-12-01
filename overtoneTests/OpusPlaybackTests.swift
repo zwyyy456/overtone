@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import Testing
+import OvertoneCore
 @testable import overtone
 
 struct OpusPlaybackTests {
@@ -121,7 +122,7 @@ struct OpusPlaybackTests {
         try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 512)
         defer { playback.stop() }
         try await playback.prepare(.local(url, root: url.deletingLastPathComponent()), entryID: UUID(),
-            at: 0, generation: 1, ended: {}, failed: { _ in Issue.record("Unexpected decoder failure") },
+            at: 0, generation: 1, ended: {}, failed: { _, _ in Issue.record("Unexpected decoder failure") },
             buffering: { _ in }, advanced: { _ in })
         try playback.play()
         let output = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 512))

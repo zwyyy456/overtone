@@ -1,4 +1,5 @@
 import Foundation
+import OvertoneCore
 import Testing
 @testable import overtone
 
@@ -25,7 +26,11 @@ struct CompleteFileTagsTests {
         try FileManager.default.copyItem(at: fixture, to: cached)
         let file = TrackFile(url: cached, root: folder)
         #expect(try await file.embeddedLyrics() == "第一行歌詞")
-        #expect(try await file.embeddedArtwork()?.prefix(8) == Data([137, 80, 78, 71, 13, 10, 26, 10]))
+        let artworkFolder = folder.appending(path: "Artwork")
+        let artworkStore = ArtworkStore(directory: artworkFolder)
+        let artwork = try #require(try await artworkStore.storeEmbedded(from: file, pixels: 160))
+        let thumbnail = artworkFolder.appending(component: artwork.thumbnailName(at: 160))
+        #expect(try Data(contentsOf: thumbnail).prefix(8) == Data([137, 80, 78, 71, 13, 10, 26, 10]))
         let decoder = try FileDecoder(bytes: LocalBytes(url: cached, root: folder))
         defer { decoder.cancel() }
         let format = try await decoder.open(at: 0)
@@ -36,7 +41,7 @@ struct CompleteFileTagsTests {
         try FileManager.default.copyItem(at: untagged, to: untaggedCache)
         let untaggedFile = TrackFile(url: untaggedCache, root: folder)
         #expect(try await untaggedFile.embeddedLyrics() == nil)
-        #expect(try await untaggedFile.embeddedArtwork() == nil)
+        #expect(try await artworkStore.storeEmbedded(from: untaggedFile, pixels: 160) == nil)
     }
 }
 

@@ -1,4 +1,6 @@
 import Foundation
+import OvertoneCore
+import Synchronization
 
 // All FileHandle operations belong to the decoder queue.
 final class LocalBytes: BlockingByteSource, @unchecked Sendable {
@@ -66,10 +68,9 @@ struct RangeResponse: Sendable {
             switch http.statusCode {
             case 401: throw Failure.authenticationRequired
             case 403: throw Failure.forbidden
-            case 429, 503:
-                throw Failure.busy(retryAfter: HTTPPolicy.retryAfter(http.value(forHTTPHeaderField: "Retry-After"), default: 5))
             default: break
             }
+            if let seconds = HTTPPolicy.busyDelay(for: http) { throw Failure.busy(retryAfter: seconds) }
             if revision != nil, [200, 412, 416].contains(http.statusCode) { throw PlaybackFailure.contentChanged }
             guard http.statusCode == 206,
                   let contentRange = http.value(forHTTPHeaderField: "Content-Range"),
@@ -115,43 +116,97 @@ struct RangeResponse: Sendable {
     }
 }
 
-// The condition owns request completion and cancellation. Only the decoder queue touches the byte window.
+// Each decoder has its own cancellation condition. Readers opened by Seek can share one validated resource.
 final class RemoteBytes: BlockingByteSource, @unchecked Sendable {
-    let completeLength: Int64
-    private let request: URLRequest
-    private let session: URLSession
-    private let revision: String?
+    private static let blockSize: Int64 = 262_144
+
+    final class Resource: Sendable {
+        private struct Cache {
+            var blocks: [(start: Int64, data: Data)] = []
+            var invalidated = false
+        }
+
+        let length: Int64
+        private let request: URLRequest
+        private let session: URLSession
+        private let revision: String?
+        private let initial: Data
+        private let cache = Mutex(Cache())
+
+        fileprivate init(request: URLRequest, session: URLSession, response: RangeResponse) {
+            self.request = request
+            self.session = session
+            revision = response.etag
+            length = response.total
+            initial = response.data
+        }
+
+        deinit { session.invalidateAndCancel() }
+
+        func canReuse(for request: URLRequest) -> Bool {
+            revision != nil && self.request == request && self.request.allHTTPHeaderFields == request.allHTTPHeaderFields
+                && cache.withLock { !$0.invalidated }
+        }
+
+        fileprivate func cachedBlock(at start: Int64) throws -> Data? {
+            try cache.withLock { cache in
+                guard !cache.invalidated else { throw PlaybackFailure.contentChanged }
+                if start == 0 { return initial }
+                guard let index = cache.blocks.firstIndex(where: { $0.start == start }) else { return nil }
+                let block = cache.blocks.remove(at: index)
+                cache.blocks.append(block)
+                return block.data
+            }
+        }
+
+        fileprivate func fetchBlock(at start: Int64) async throws -> Data {
+            guard let revision else { throw PlaybackFailure.unsupportedRepresentation }
+            let end = start + min(RemoteBytes.blockSize, length - start)
+            let response: RangeResponse
+            do {
+                response = try await RangeResponse.readWithRetry(start..<end, request: request, in: session,
+                                                                 revision: revision, total: length)
+            } catch PlaybackFailure.contentChanged {
+                cache.withLock {
+                    $0.invalidated = true
+                    $0.blocks.removeAll()
+                }
+                throw PlaybackFailure.contentChanged
+            }
+            try Task.checkCancellation()
+            try cache.withLock { cache in
+                guard !cache.invalidated else { throw PlaybackFailure.contentChanged }
+                cache.blocks.removeAll { $0.start == start }
+                cache.blocks.append((start, response.data))
+                if cache.blocks.count > 8 { cache.blocks.removeFirst() }
+            }
+            return response.data
+        }
+    }
+
+    let resource: Resource
+    var completeLength: Int64 { resource.length }
     private let condition = NSCondition()
     private var cancelled = false
     private var active: Task<Void, Never>?
-    private var result: Result<RangeResponse, any Error>?
-    private var window: Data = Data()
-    private var windowStart: Int64 = 0
+    private var result: Result<Data, any Error>?
 
     static func open(_ request: URLRequest, onInitialBytes: (@Sendable (RangeResponse) -> Void)? = nil,
                      session: URLSession = HTTPPolicy.session()) async throws -> RemoteBytes {
         do {
-            let response = try await RangeResponse.readWithRetry(0..<262_144, request: request, in: session)
+            let response = try await RangeResponse.readWithRetry(0..<blockSize, request: request, in: session)
             guard response.etag != nil || response.data.count == response.total else {
                 throw PlaybackFailure.unsupportedRepresentation
             }
             onInitialBytes?(response)
-            return RemoteBytes(request: request, session: session, initial: response)
+            return RemoteBytes(resource: Resource(request: request, session: session, response: response))
         } catch {
             session.invalidateAndCancel()
             throw error
         }
     }
 
-    private init(request: URLRequest, session: URLSession, initial: RangeResponse) {
-        self.request = request
-        self.session = session
-        revision = initial.etag
-        completeLength = initial.total
-        window = initial.data
-    }
-
-    deinit { session.invalidateAndCancel() }
+    init(resource: Resource) { self.resource = resource }
 
     func cancel() {
         condition.lock()
@@ -162,16 +217,14 @@ final class RemoteBytes: BlockingByteSource, @unchecked Sendable {
     }
 
     func read(at offset: Int64, count: Int) throws -> Data {
+        guard !condition.withLock({ cancelled }) else { throw CancellationError() }
         let end = offset + min(Int64(count), max(0, completeLength - offset))
         var position = offset
         var data = Data()
         while position < end {
-            if position < windowStart || position >= windowStart + Int64(window.count) {
-                let length = min(Int64(262_144), completeLength - position)
-                window = try fetch(position..<(position + length)).data
-                windowStart = position
-            }
-            let start = Int(position - windowStart)
+            let blockStart = position / Self.blockSize * Self.blockSize
+            let window = try resource.cachedBlock(at: blockStart) ?? fetch(at: blockStart)
+            let start = Int(position - blockStart)
             let length = min(Int(end - position), window.count - start)
             data.append(window[start..<(start + length)])
             position += Int64(length)
@@ -179,17 +232,15 @@ final class RemoteBytes: BlockingByteSource, @unchecked Sendable {
         return data
     }
 
-    private func fetch(_ range: Range<Int64>) throws -> RangeResponse {
+    private func fetch(at start: Int64) throws -> Data {
         condition.lock()
         defer { condition.unlock() }
         guard !cancelled else { throw CancellationError() }
-        guard let revision else { throw PlaybackFailure.unsupportedRepresentation }
         result = nil
-        active = Task { [request, session, revision, completeLength] in
-            let response: Result<RangeResponse, any Error>
+        active = Task { [resource] in
+            let response: Result<Data, any Error>
             do {
-                response = .success(try await RangeResponse.readWithRetry(range, request: request, in: session,
-                                                                          revision: revision, total: completeLength))
+                response = .success(try await resource.fetchBlock(at: start))
             } catch {
                 response = .failure(error)
             }

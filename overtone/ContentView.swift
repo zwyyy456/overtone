@@ -1,8 +1,14 @@
+import OvertoneCore
 import SwiftUI
 import UniformTypeIdentifiers
 
 private enum LibraryPage: Hashable {
-    case all, favorites, source(UUID), playlist(UUID), catalog
+    case all, favorites, source(UUID), playlist(UUID), catalog, collections(LibraryCollectionKind)
+}
+
+private extension LibraryCollectionKind {
+    var title: String { self == .albums ? "Albums" : "Artists" }
+    var icon: String { self == .albums ? "square.stack" : "music.mic" }
 }
 
 struct ContentView: View {
@@ -10,23 +16,29 @@ struct ContentView: View {
     @State private var selection: LibraryPage? = .all
     private var page: LibraryPage { selection ?? .all }
     @State private var tracks: [LibraryTrack] = []
+    @State private var collections: [LibraryCollection] = []
+    @State private var selectedCollection: LibraryCollection?
     @State private var search = ""
     @State private var catalogSearch = ""
-    @State private var showsQueue = false
+    @State private var isSearchPresented = false
+    @State private var showsPlaybackInspector = false
     @State private var showsSources = false
     @State private var reconnectingSource: Source?
     @State private var removingSource: Source?
     @State private var showsPlaylist = false
     @State private var playlistName = ""
     @State private var editingTrack: LibraryTrack?
+    @State private var statisticsTrack: LibraryTrack?
     @State private var versionTrack: LibraryTrack?
     @State private var deletingPlaylist: UnifiedPlaylist?
     @State private var hasMoreSongs = false
     @State private var loadingMore = false
-    @FocusState private var searchFocused: Bool
+    @State private var hoveredTrackID: UUID?
+    @State private var hoveredCollectionID: LibraryQuery.Scope?
 
     private struct Query: Equatable {
         let page: LibraryPage
+        let collection: LibraryQuery.Scope?
         let term: String
         let revision: Int
         let searchRevision: Int
@@ -34,63 +46,9 @@ struct ContentView: View {
 
     var body: some View {
         NavigationSplitView {
-            List(selection: $selection) {
-                Section("Library") {
-                    destination(.all, "Songs", "music.note.list")
-                    destination(.favorites, "Favorites", "heart")
-                    if model.sources.contains(where: { $0.kind == .appleMusic && $0.isBound }) {
-                        destination(.catalog, "Apple Music Catalog", "magnifyingglass")
-                    }
-                }
-                Section("Sources") {
-                    ForEach(model.sources) { source in
-                        destination(.source(source.id), source.name, icon(source.kind))
-                    }
-                    Button("Add Source", systemImage: "plus") { showsSources = true }
-                }
-                Section("Playlists") {
-                    ForEach(model.playlists) { playlist in
-                        destination(.playlist(playlist.id), playlist.title, "music.note.list")
-                            .contextMenu {
-                                Button("Delete Playlist", systemImage: "trash", role: .destructive) {
-                                    deletingPlaylist = playlist
-                                }
-                            }
-                    }
-                    Button("New Playlist", systemImage: "plus") { showsPlaylist = true }
-                }
-            }
-            .navigationTitle("Overtone")
-            #if os(macOS)
-            .navigationSplitViewColumnWidth(min: 180, ideal: 220)
-            #endif
+            sidebar
         } detail: {
-            library
-                .navigationTitle(title)
-                .toolbar {
-                    if case let .source(id) = page, let source = model.sources.first(where: { $0.id == id }) {
-                        sourceControls(source)
-                    }
-                    if model.hasCloudLibrary {
-                        Menu("Library Space", systemImage: "icloud") {
-                            Button("Open iCloud Library") { Task { await model.refreshCloudAccount(interactive: true) } }
-                            if model.isUsingCloudLibrary {
-                                Button("Open Local Library") { Task { await model.openLocalLibrary() } }
-                            }
-                        }
-                    }
-                    Button("Queue", systemImage: "list.bullet") { showsQueue.toggle() }
-                    #if os(macOS)
-                    Button("Focus Search", systemImage: "magnifyingglass") { searchFocused = true }
-                        .keyboardShortcut("k")
-                    #endif
-                }
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    if model.playback.current != nil { PlayerBar(model: model) }
-                }
-                .inspector(isPresented: $showsQueue) {
-                    QueueView(player: model.playback)
-                }
+            detailView
         }
         .sheet(isPresented: $showsSources) { SourceSheet(model: model) }
         .sheet(item: $reconnectingSource) { SourceSheet(model: model, reconnecting: $0) }
@@ -103,6 +61,19 @@ struct ContentView: View {
             }
         }
         .sheet(item: $editingTrack) { track in TrackEditor(model: model, track: track) }
+        .sheet(item: $statisticsTrack) { track in
+            NavigationStack {
+                Form { PlexStatisticsView(model: model, reference: track.reference, showsStatus: true) }
+                    .formStyle(.grouped)
+                    .navigationTitle(track.display.title)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) { Button("Done") { statisticsTrack = nil } }
+                    }
+            }
+            #if os(macOS)
+            .frame(minWidth: 340, minHeight: 185)
+            #endif
+        }
         .sheet(item: $versionTrack) { track in TrackVersionsView(model: model, track: track) }
         .alert("New Playlist", isPresented: $showsPlaylist) {
             TextField("Name", text: $playlistName)
@@ -129,7 +100,136 @@ struct ContentView: View {
         .task(id: query) {
             await load(page)
         }
-        .onChange(of: page) { tracks = []; hasMoreSongs = false; search = ""; catalogSearch = "" }
+        .onChange(of: page) {
+            showCollection(nil)
+            catalogSearch = ""
+        }
+    }
+
+    private var detailView: some View {
+        library
+            .navigationTitle(title)
+            .searchable(text: $search, isPresented: $isSearchPresented, prompt: searchPrompt)
+            .onSubmit(of: .search) {
+                if page == .catalog { catalogSearch = search }
+            }
+            .toolbar { detailToolbar }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if model.playback.current != nil { PlayerBar(model: model) }
+            }
+            .inspector(isPresented: $showsPlaybackInspector) {
+                PlaybackInspector(model: model)
+                    .inspectorColumnWidth(min: 260, ideal: 310, max: 420)
+            }
+    }
+
+    @ToolbarContentBuilder private var detailToolbar: some ToolbarContent {
+        if case let .collections(kind) = page, selectedCollection != nil {
+            ToolbarItem(placement: .navigation) {
+                Button(kind.title, systemImage: "chevron.backward") { showCollection(nil) }
+            }
+        }
+        ToolbarItemGroup(placement: .primaryAction) {
+            if case let .source(id) = page, let source = model.sources.first(where: { $0.id == id }) {
+                sourceControls(source)
+            }
+            if model.hasCloudLibrary {
+                Menu("Library Space", systemImage: "icloud") {
+                    Button("Open iCloud Library") { Task { await model.refreshCloudAccount(interactive: true) } }
+                    if model.isUsingCloudLibrary {
+                        Button("Open Local Library") { Task { await model.openLocalLibrary() } }
+                    }
+                }
+            }
+            Button("Queue and Lyrics", systemImage: "sidebar.trailing") {
+                withAnimation(.snappy) { showsPlaybackInspector.toggle() }
+            }
+            .help("Toggle Queue and Lyrics")
+            #if os(macOS)
+            Button("Focus Search", systemImage: "magnifyingglass") { isSearchPresented = true }
+                .keyboardShortcut("k")
+                .help("Search Library (⌘K)")
+            #endif
+        }
+    }
+
+    private var sidebar: some View {
+        List(selection: $selection) {
+            Section("Library") {
+                destination(.all, "Songs", "music.note.list")
+                destination(.collections(.albums), "Albums", "square.stack")
+                destination(.collections(.artists), "Artists", "music.mic")
+                destination(.favorites, "Favorites", "heart")
+                if model.sources.contains(where: { $0.kind == .appleMusic && $0.isBound }) {
+                    destination(.catalog, "Apple Music Catalog", "magnifyingglass")
+                }
+            }
+            Section {
+                ForEach(model.sources) { source in
+                    NavigationLink(value: LibraryPage.source(source.id)) {
+                        HStack(spacing: 8) {
+                            Label(source.name, systemImage: source.kind.symbolName)
+                            Spacer()
+                            Circle()
+                                .fill(source.isBound ? source.kind.badgeColor.opacity(0.9) : Color.orange.opacity(0.75))
+                                .frame(width: 7, height: 7)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                }
+                if model.sources.isEmpty {
+                    Button("Add Source", systemImage: "plus") { showsSources = true }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                HStack {
+                    Text("Sources")
+                    Spacer()
+                    Button { showsSources = true } label: {
+                        Image(systemName: "plus")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("Add Source")
+                    .help("Add Source")
+                }
+            }
+            Section {
+                ForEach(model.playlists) { playlist in
+                    destination(.playlist(playlist.id), playlist.title, "music.note.list")
+                        .contextMenu {
+                            Button("Delete Playlist", systemImage: "trash", role: .destructive) {
+                                deletingPlaylist = playlist
+                            }
+                        }
+                }
+                if model.playlists.isEmpty {
+                    Button("New Playlist", systemImage: "plus") { showsPlaylist = true }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                HStack {
+                    Text("Playlists")
+                    Spacer()
+                    Button { showsPlaylist = true } label: {
+                        Image(systemName: "plus")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("New Playlist")
+                    .help("New Playlist")
+                }
+            }
+        }
+        .listStyle(.sidebar)
+        .navigationTitle("Overtone")
+        #if os(macOS)
+        .navigationSplitViewColumnWidth(min: 195, ideal: 225)
+        #endif
     }
 
     @ViewBuilder private func sourceControls(_ source: Source) -> some View {
@@ -148,6 +248,11 @@ struct ContentView: View {
                         Task { await model.setWebDAVTagMode(mode, for: source) }
                     })) { WebDAVTagPickerOptions() }
                 }
+                if source.isBound, source.kind == .plex {
+                    Toggle("Prefer MP3 Transcoding", isOn: Binding(get: { source.prefersPlexMP3 }, set: { enabled in
+                        Task { await model.setPlexMP3(enabled, for: source) }
+                    }))
+                }
                 if source.isBound {
                     Button("Disconnect This Device", systemImage: "link.badge.plus") {
                         Task { await model.disconnectSource(source, onAllDevices: false) }
@@ -158,132 +263,373 @@ struct ContentView: View {
         }
     }
 
-    private var library: some View {
-        VStack(spacing: 0) {
-            if page == .catalog {
-                TextField("Search Apple Music", text: $search)
-                    .focused($searchFocused)
-                    .onSubmit { catalogSearch = search }
-                    .textFieldStyle(.roundedBorder)
-                    .padding()
-            } else if case .playlist = page {
-                EmptyView()
-            } else {
-                TextField("Search songs, artists, albums or pinyin", text: $search)
-                    .focused($searchFocused)
-                    .textFieldStyle(.roundedBorder)
-                    .padding()
-            }
-            if tracks.isEmpty {
-                ContentUnavailableView {
-                    Label(search.isEmpty ? "No Songs" : "No Results", systemImage: "music.note.list")
-                } description: {
-                    if model.sources.isEmpty { Text("Add a source to build your library.") }
-                } actions: {
-                    if model.sources.isEmpty { Button("Add Source") { showsSources = true } }
+    @ViewBuilder private var library: some View {
+        if case let .collections(kind) = page, selectedCollection == nil {
+            collectionGrid(kind)
+        } else if tracks.isEmpty {
+            ContentUnavailableView {
+                Label(emptyStateTitle, systemImage: page == .catalog ? "magnifyingglass" : "music.note.list")
+            } description: {
+                if model.sources.isEmpty {
+                    Text("Add a local folder, WebDAV server, Plex library, or Apple Music to build your library.")
+                } else if page == .catalog && catalogSearch.isEmpty {
+                    Text("Type a song, artist, or album in the search bar and press Return.")
                 }
-            } else {
-                List {
+            } actions: {
+                if model.sources.isEmpty {
+                    Button("Add Source") { showsSources = true }
+                        .buttonStyle(.borderedProminent)
+                }
+            }
+        } else {
+            ScrollView {
+                LazyVStack(spacing: 2) {
                     ForEach(tracks) { track in
-                        HStack {
-                            Button { play(track) } label: {
-                                HStack {
-                                    TrackCover(model: model, reference: track.reference, points: 36)
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(track.display.title)
-                                        let subtitle = (track.display.artists + [track.display.album ?? ""]).filter { !$0.isEmpty }
-                                        if !subtitle.isEmpty {
-                                            Text(subtitle.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
-                                        }
-                                    }
-                                    Spacer()
-                                    if model.downloaded.contains(track.reference) {
-                                        Image(systemName: "arrow.down.circle.fill").accessibilityLabel("Available Offline")
-                                    } else if model.downloading == track.reference {
-                                        ProgressView().controlSize(.small).accessibilityLabel("Downloading")
-                                    }
-                                    if track.favorite { Image(systemName: "heart.fill").accessibilityLabel("Favorite") }
-                                    Text(track.source).font(.caption).foregroundStyle(.secondary)
-                                    if !track.available { Image(systemName: "exclamationmark.circle").accessibilityLabel("Unavailable") }
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .contextMenu {
-                                Button("Add to Queue", systemImage: "text.badge.plus") { model.playback.enqueue(track.queueEntry) }
-                                    .disabled(!track.available)
-                                Button(track.favorite ? "Remove from Favorites" : "Add to Favorites", systemImage: "heart") {
-                                    Task { await model.favorite(track) }
-                                }
-                                Menu("Rating", systemImage: "star") {
-                                    ForEach(1...5, id: \.self) { rating in
-                                        Button {
-                                            Task { await model.rate(track, rating) }
-                                        } label: {
-                                            Label("\(rating) Stars", systemImage: track.rating == rating ? "star.fill" : "star")
-                                        }
-                                    }
-                                    if track.rating != nil {
-                                        Button("Clear Rating") { Task { await model.rate(track, nil) } }
-                                    }
-                                }
-                                if track.available && track.reference.namespace != "catalog" {
-                                    Button("Edit Metadata", systemImage: "pencil") { editingTrack = track }
-                                }
-                                if track.kind == .webDAV || track.kind == .plex {
-                                    if model.downloading == track.reference {
-                                        Button("Cancel Download", systemImage: "xmark.circle", action: model.cancelDownload)
-                                    } else if model.downloaded.contains(track.reference) {
-                                        Button("Remove Download", systemImage: "trash") { Task { await model.removeDownload(track) } }
-                                    } else {
-                                        Button("Download Original", systemImage: "arrow.down.circle") { model.download(track) }
-                                            .disabled(model.downloading != nil || !track.available)
-                                    }
-                                }
-                                if !model.playlists.isEmpty {
-                                    Menu("Add to Playlist", systemImage: "music.note.list") {
-                                        ForEach(model.playlists) { playlist in
-                                            Button(playlist.title) { Task { await model.add(track, to: playlist.id) } }
-                                        }
-                                    }
-                                }
-                                if case let .playlist(playlist) = page {
-                                    Button("Move Up", systemImage: "arrow.up") {
-                                        Task { await model.movePlaylistItem(track.id, in: playlist, by: -1) }
-                                    }
-                                    .disabled(tracks.first?.id == track.id)
-                                    Button("Move Down", systemImage: "arrow.down") {
-                                        Task { await model.movePlaylistItem(track.id, in: playlist, by: 1) }
-                                    }
-                                    .disabled(tracks.last?.id == track.id)
-                                    Button("Remove from Playlist", systemImage: "trash", role: .destructive) {
-                                        Task { await model.removeItem(track.id) }
-                                    }
-                                }
-                            }
-                            if track.hasVersions {
-                                Button("Versions", systemImage: "square.stack") { versionTrack = track }
-                                    .labelStyle(.iconOnly)
-                                    .buttonStyle(.borderless)
-                                    .help("Show Versions")
-                            }
-                        }
+                        trackRow(track)
                     }
                     if hasMoreSongs {
                         Button("Load More Songs") { Task { await load(page, offset: tracks.count) } }
+                            .buttonStyle(.bordered)
                             .disabled(loadingMore)
+                            .padding(.vertical, 16)
                     }
                 }
-                .listStyle(.plain)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
             }
         }
+    }
+
+    private var emptyStateTitle: String {
+        if page == .catalog && catalogSearch.isEmpty { return "Search Apple Music Catalog" }
+        return search.isEmpty ? "No Songs" : "No Results"
+    }
+
+    private func trackRow(_ track: LibraryTrack) -> some View {
+        let isCurrent = model.playback.current?.reference == track.reference
+        let isPlayingCurrent = isCurrent && model.playback.intent == .play
+        let isHovered = hoveredTrackID == track.id
+        let isDownloaded = model.downloaded.contains(track.reference)
+
+        return HStack(spacing: 12) {
+            Button { play(track) } label: {
+                HStack(spacing: 12) {
+                    ZStack {
+                        TrackCover(model: model, reference: track.reference, points: 42)
+                        if isCurrent || isHovered {
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(.black.opacity(0.45))
+                            Image(systemName: isPlayingCurrent ? "waveform" : "play.fill")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.white)
+                        }
+                    }
+                    .frame(width: 42, height: 42)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(track.display.title)
+                            .font(.body.weight(isCurrent ? .semibold : .regular))
+                            .foregroundStyle(isCurrent ? Color.accentColor : Color.primary)
+                            .lineLimit(1)
+                        let subtitle = (track.display.artists + [track.display.album ?? ""]).filter { !$0.isEmpty }
+                        if !subtitle.isEmpty {
+                            Text(subtitle.joined(separator: " · "))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    Spacer(minLength: 8)
+
+                    HStack(spacing: 8) {
+                        if !track.available && !isDownloaded {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                                .accessibilityLabel("Unavailable")
+                        }
+                        if isDownloaded {
+                            Image(systemName: "arrow.down.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .accessibilityLabel("Available Offline")
+                        } else if model.downloading == track.reference {
+                            ProgressView().controlSize(.small).accessibilityLabel("Downloading")
+                        }
+                        if track.favorite {
+                            Image(systemName: "heart.fill")
+                                .font(.caption)
+                                .foregroundStyle(Color.accentColor)
+                                .accessibilityLabel("Favorite")
+                        }
+                        SourceBadgePill(kind: track.kind, text: track.source)
+                        if let duration = track.display.duration, duration.isFinite, duration > 0 {
+                            Text(Duration.seconds(duration.rounded(.down)).formatted(.time(pattern: .minuteSecond)))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .frame(minWidth: 36, alignment: .trailing)
+                        }
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .contextMenu { trackContextMenu(track) }
+
+            if track.hasVersions {
+                Button("Versions", systemImage: "square.stack") { versionTrack = track }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+                    .help("Show Versions")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(isCurrent ? Color.accentColor.opacity(0.08) : (isHovered ? Color.primary.opacity(0.04) : .clear))
+        )
+        #if os(macOS)
+        .onHover { hoveredTrackID = $0 ? track.id : nil }
+        #endif
+    }
+
+    @ViewBuilder private func trackContextMenu(_ track: LibraryTrack) -> some View {
+        Button("Add to Queue", systemImage: "text.badge.plus") { model.playback.enqueue(track.queueEntry) }
+            .disabled(!track.available && !model.downloaded.contains(track.reference))
+        Button(track.favorite ? "Remove from Favorites" : "Add to Favorites", systemImage: "heart") {
+            Task { await model.favorite(track) }
+        }
+        Menu("Rating", systemImage: "star") {
+            ForEach(1...5, id: \.self) { rating in
+                Button {
+                    Task { await model.rate(track, rating) }
+                } label: {
+                    Label("\(rating) Stars", systemImage: track.rating == rating ? "star.fill" : "star")
+                }
+            }
+            if track.rating != nil {
+                Button("Clear Rating") { Task { await model.rate(track, nil) } }
+            }
+        }
+        if track.available && track.reference.namespace != "catalog" {
+            Button("Edit Metadata", systemImage: "pencil") { editingTrack = track }
+        }
+        if track.kind == .plex {
+            Button("Plex Statistics", systemImage: "chart.bar") { statisticsTrack = track }
+        }
+        if track.kind == .webDAV || track.kind == .plex {
+            if model.downloading == track.reference {
+                Button("Cancel Download", systemImage: "xmark.circle", action: model.cancelDownload)
+            } else if model.downloaded.contains(track.reference) {
+                Button("Remove Download", systemImage: "trash") { Task { await model.removeDownload(track) } }
+            } else {
+                Button("Download Original", systemImage: "arrow.down.circle") { model.download(track) }
+                    .disabled(model.downloading != nil || !track.available)
+            }
+        }
+        if !model.playlists.isEmpty {
+            Menu("Add to Playlist", systemImage: "music.note.list") {
+                ForEach(model.playlists) { playlist in
+                    Button(playlist.title) { Task { await model.add(track, to: playlist.id) } }
+                }
+            }
+        }
+        if case let .playlist(playlist) = page {
+            Button("Move Up", systemImage: "arrow.up") {
+                Task { await model.movePlaylistItem(track.id, in: playlist, by: -1) }
+            }
+            .disabled(tracks.first?.id == track.id)
+            Button("Move Down", systemImage: "arrow.down") {
+                Task { await model.movePlaylistItem(track.id, in: playlist, by: 1) }
+            }
+            .disabled(tracks.last?.id == track.id)
+            Button("Remove from Playlist", systemImage: "trash", role: .destructive) {
+                Task { await model.removeItem(track.id) }
+            }
+        }
+    }
+
+    @ViewBuilder private func collectionGrid(_ kind: LibraryCollectionKind) -> some View {
+        if collections.isEmpty {
+            ContentUnavailableView(search.isEmpty ? "No \(kind.title)" : "No Results", systemImage: kind.icon)
+        } else if kind == .albums {
+            let columns = [GridItem(.adaptive(minimum: 156, maximum: 196), spacing: 20)]
+            ScrollView {
+                LazyVGrid(columns: columns, alignment: .leading, spacing: 24) {
+                    ForEach(collections) { collection in
+                        albumCard(collection)
+                    }
+                }
+                .padding(20)
+
+                if hasMoreSongs {
+                    Button("Load More") { Task { await load(page, offset: collections.count) } }
+                        .buttonStyle(.bordered)
+                        .disabled(loadingMore)
+                        .padding(.bottom, 20)
+                }
+            }
+        } else {
+            let columns = [GridItem(.adaptive(minimum: 132, maximum: 168), spacing: 20)]
+            ScrollView {
+                LazyVGrid(columns: columns, spacing: 24) {
+                    ForEach(collections) { collection in
+                        artistCard(collection)
+                    }
+                }
+                .padding(20)
+
+                if hasMoreSongs {
+                    Button("Load More") { Task { await load(page, offset: collections.count) } }
+                        .buttonStyle(.bordered)
+                        .disabled(loadingMore)
+                        .padding(.bottom, 20)
+                }
+            }
+        }
+    }
+
+    private func albumCard(_ collection: LibraryCollection) -> some View {
+        let isHovered = hoveredCollectionID == collection.id
+        let palette = OvertoneTheme.palette(for: collection.title + collection.source)
+        let sourceKind = sourceKind(for: collection)
+        let trackCount: Int? = if case let .album(album) = collection.summary { album.trackCount } else { nil }
+        let artistLine: String = if case let .album(album) = collection.summary, !album.albumArtists.isEmpty {
+            album.albumArtists.joined(separator: ", ")
+        } else {
+            collection.source
+        }
+
+        return Button { showCollection(collection) } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                ZStack(alignment: .bottomTrailing) {
+                    ZStack {
+                        LinearGradient(colors: palette, startPoint: .topLeading, endPoint: .bottomTrailing)
+                        Image(systemName: "square.stack.fill")
+                            .font(.system(size: 42, weight: .light))
+                            .foregroundStyle(.white.opacity(0.65))
+                    }
+                    .aspectRatio(1, contentMode: .fit)
+                    .clipShape(.rect(cornerRadius: 12, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(.white.opacity(0.14), lineWidth: 0.5)
+                    }
+                    .shadow(color: .black.opacity(isHovered ? 0.22 : 0.12), radius: isHovered ? 12 : 6, y: 4)
+
+                    if isHovered {
+                        Image(systemName: "play.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 34, height: 34)
+                            .background(Color.accentColor, in: Circle())
+                            .shadow(radius: 4, y: 2)
+                            .padding(10)
+                            .transition(.scale.combined(with: .opacity))
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(collection.title)
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(artistLine)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        SourceBadgePill(kind: sourceKind, text: collection.source)
+                        if let trackCount {
+                            Text("\(trackCount)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        #if os(macOS)
+        .onHover { hovering in
+            withAnimation(.snappy(duration: 0.16)) {
+                hoveredCollectionID = hovering ? collection.id : nil
+            }
+        }
+        #endif
+    }
+
+    private func artistCard(_ collection: LibraryCollection) -> some View {
+        let isHovered = hoveredCollectionID == collection.id
+        let palette = OvertoneTheme.palette(for: collection.title)
+        let sourceKind = sourceKind(for: collection)
+
+        return Button { showCollection(collection) } label: {
+            VStack(spacing: 10) {
+                ZStack {
+                    Circle()
+                        .fill(LinearGradient(colors: palette, startPoint: .topLeading, endPoint: .bottomTrailing))
+                        .frame(width: 108, height: 108)
+                        .shadow(color: .black.opacity(isHovered ? 0.22 : 0.12), radius: isHovered ? 10 : 6, y: 3)
+                        .scaleEffect(isHovered ? 1.03 : 1.0)
+                    Text(OvertoneTheme.initials(for: collection.title))
+                        .font(.title2.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.92))
+                }
+
+                VStack(spacing: 4) {
+                    Text(collection.title)
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    SourceBadgePill(kind: sourceKind, text: collection.source)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        #if os(macOS)
+        .onHover { hovering in
+            withAnimation(.snappy(duration: 0.16)) {
+                hoveredCollectionID = hovering ? collection.id : nil
+            }
+        }
+        #endif
+    }
+
+    private func sourceKind(for collection: LibraryCollection) -> SourceKind? {
+        switch collection.scope {
+        case let .album(sourceID, _), let .artist(sourceID, _), let .source(sourceID):
+            model.sources.first { $0.id == sourceID }?.kind
+        default:
+            nil
+        }
+    }
+
+    private var searchPrompt: String {
+        if page == .catalog { return "Search Apple Music" }
+        if case let .collections(kind) = page, selectedCollection == nil { return "Search \(kind.title)" }
+        return "Search songs, artists, albums or pinyin"
+    }
+
+    private func showCollection(_ collection: LibraryCollection?) {
+        selectedCollection = collection
+        collections = []
+        tracks = []
+        hasMoreSongs = false
+        search = ""
     }
 
     private func destination(_ value: LibraryPage, _ title: String, _ icon: String) -> some View {
         NavigationLink(value: value) {
             Label(title, systemImage: icon)
         }
-
     }
 
     private var title: String {
@@ -293,11 +639,12 @@ struct ContentView: View {
         case .catalog: "Apple Music Catalog"
         case let .source(id): model.sources.first { $0.id == id }?.name ?? "Source"
         case let .playlist(id): model.playlists.first { $0.id == id }?.title ?? "Playlist"
+        case let .collections(kind): selectedCollection?.title ?? kind.title
         }
     }
 
     private var query: Query {
-        Query(page: page, term: page == .catalog ? catalogSearch : search, revision: model.revision,
+        Query(page: page, collection: selectedCollection?.scope, term: page == .catalog ? catalogSearch : search, revision: model.revision,
               searchRevision: page != .catalog && !search.isEmpty ? model.searchRevision : 0)
     }
 
@@ -308,17 +655,27 @@ struct ContentView: View {
             loadingMore = true
         }
         defer { if offset > 0 { loadingMore = false } }
+        if case let .collections(kind) = page, selectedCollection == nil {
+            let result = await model.collections(kind, search: search, offset: offset)
+            guard !Task.isCancelled, query == self.query else { return }
+            if offset == 0 { collections = result } else { collections += result }
+            hasMoreSongs = result.count == Library.pageSize
+            return
+        }
         let result: [LibraryTrack]
         switch page {
         case .catalog:
             result = catalogSearch.isEmpty ? [] : await model.catalog(catalogSearch)
         case let .playlist(id):
-            result = await model.tracks(search: "", source: nil, favorites: false, playlist: id)
+            result = await model.tracks(LibraryQuery(scope: .playlist(id)))
         case let .source(id):
-            result = await model.tracks(search: search, source: id, favorites: false, playlist: nil, offset: offset)
+            result = await model.tracks(LibraryQuery(scope: .source(id), search: search, offset: offset))
+        case .collections:
+            guard let selectedCollection else { return }
+            result = await model.tracks(LibraryQuery(scope: selectedCollection.scope, search: search, offset: offset))
         case .all, .favorites:
-            result = await model.tracks(search: search, source: nil, favorites: page == .favorites, playlist: nil,
-                                        offset: offset, foldVersions: page == .all && search.isEmpty)
+            let scope: LibraryQuery.Scope = page == .favorites ? .favorites : .songs
+            result = await model.tracks(LibraryQuery(scope: scope, search: search, offset: offset))
         }
         guard !Task.isCancelled, query == self.query else { return }
         if offset == 0 { tracks = result } else { tracks += result }
@@ -333,15 +690,6 @@ struct ContentView: View {
         let playable = tracks.filter { $0.available || model.downloaded.contains($0.reference) }
         if let index = playable.firstIndex(where: { $0.id == track.id }) {
             model.playback.replace(with: playable.map(\.queueEntry), at: index)
-        }
-    }
-
-    private func icon(_ kind: SourceKind) -> String {
-        switch kind {
-        case .local: "folder"
-        case .webDAV: "network"
-        case .plex: "server.rack"
-        case .appleMusic: "music.note"
         }
     }
 }
@@ -426,100 +774,343 @@ private struct TrackVersionsView: View {
 struct PlayerBar: View {
     let model: AppModel
     private var player: PlaybackCoordinator { model.playback }
+    @Environment(\.dynamicTypeSize) private var typeSize
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
     @State private var showsDetails = false
     @State private var showsNowPlaying = false
-    @State private var scrubPosition: Double?
+    @State private var showsSignalPath = false
+    @State private var showsError = false
+    @State private var waveform: TrackWaveform?
+
+    private var compact: Bool {
+        #if os(iOS)
+        horizontalSizeClass == .compact || typeSize.isAccessibilitySize
+        #else
+        false
+        #endif
+    }
+
+    private var currentSource: Source? {
+        guard let entry = player.current else { return nil }
+        return model.sources.first { $0.id == entry.reference.sourceID }
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                if let entry = player.current {
-                    let reference = entry.reference
-                    let complete = model.downloaded.contains(reference)
-                        || model.sources.contains { $0.id == reference.sourceID && $0.kind == .local }
-                    TrackCover(model: model, reference: reference, points: 38, loadIfNeeded: complete)
-                }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(player.current?.display.title ?? "No Song Playing").font(.headline).lineLimit(1)
-                    if let entry = player.current, !entry.display.artists.isEmpty {
-                        Text(entry.display.artists.joined(separator: ", ")).font(.caption).lineLimit(1)
-                    }
-                }
-                Spacer()
-                Button("Previous", systemImage: "backward.end.fill", action: player.previous)
-                Button(player.intent == .play ? "Pause" : "Play",
-                       systemImage: player.intent == .play ? "pause.fill" : "play.fill", action: player.toggle)
-                Button("Next", systemImage: "forward.end.fill", action: player.next)
-                Button("Now Playing", systemImage: "music.note") { showsNowPlaying = true }
-                    .disabled(player.current == nil)
-                Button("Playback Details", systemImage: "slider.horizontal.3") { showsDetails.toggle() }
-            }
-            .labelStyle(.iconOnly)
-            if player.duration > 0 {
-                Slider(value: Binding(get: { min(scrubPosition ?? player.position, player.duration) },
-                                      set: { scrubPosition = $0 }), in: 0...player.duration) { started in
-                    if !started, let scrubPosition { player.seek(scrubPosition); self.scrubPosition = nil }
-                }
-                .accessibilityLabel("Playback Position")
-                .disabled(player.phase == .preparing || player.phase == .resolving)
-            }
-            if let error = player.error { Text(error).font(.caption).foregroundStyle(.red) }
-            else if player.phase == .buffering || player.phase == .preparing || player.phase == .resolving {
-                ProgressView().controlSize(.small).accessibilityLabel("Preparing Audio")
+        Group {
+            if compact {
+                compactBar
+            } else {
+                regularBar
             }
         }
-        .padding()
-        .background(.regularMaterial)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+        }
+        .shadow(color: .black.opacity(0.10), radius: 14, y: 6)
+        .padding(.horizontal, compact ? 12 : 16)
+        .padding(.bottom, compact ? 8 : 12)
         .sheet(isPresented: $showsNowPlaying) { NowPlayingDetails(model: model) }
-        .popover(isPresented: $showsDetails) {
-            VStack(alignment: .leading, spacing: 12) {
-                if let format = player.format { Text(format).font(.caption) }
-                if player.format?.hasPrefix("Native") == true {
-                    #if os(macOS)
-                    Slider(value: Binding(get: { player.nativeVolume }, set: { player.nativeVolume = $0 }), in: 0...1) {
-                        Text("Playback Volume")
+        .popover(isPresented: $showsDetails) { PlaybackSettings(player: player) }
+        .task(id: player.current?.id, priority: .utility) {
+            waveform = nil
+            guard let entry = player.current else { return }
+            let result = try? await model.waveform(for: entry)
+            if !Task.isCancelled { waveform = result }
+        }
+    }
+
+    private var compactBar: some View {
+        HStack(spacing: 10) {
+            trackSummary
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if player.error != nil {
+                errorButton
+            }
+            Button(action: player.toggle) {
+                Image(systemName: player.intent == .play ? "pause.fill" : "play.fill")
+                    .font(.body.weight(.semibold))
+                    .frame(minWidth: 40, minHeight: 40)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(player.intent == .play ? "Pause" : "Play")
+
+            Button(action: player.next) {
+                Image(systemName: "forward.fill")
+                    .font(.body)
+                    .frame(minWidth: 40, minHeight: 40)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Next")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    private var regularBar: some View {
+        HStack(spacing: 16) {
+            trackSummary
+                .frame(minWidth: 160, idealWidth: 210, maxWidth: 230, alignment: .leading)
+
+            VStack(spacing: 5) {
+                HStack(spacing: 20) {
+                    Button(action: player.toggleShuffle) {
+                        Image(systemName: "shuffle")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(player.shuffle ? Color.accentColor : Color.secondary)
                     }
-                    #endif
-                    Picker("Loudness Compensation", selection: Binding(get: { player.loudnessMode }, set: player.setLoudnessMode)) {
-                        ForEach(LoudnessMode.allCases) { Text($0.rawValue.capitalized).tag($0) }
+                    .accessibilityLabel("Shuffle")
+
+                    Button(action: player.previous) {
+                        Image(systemName: "backward.fill")
+                            .font(.body)
                     }
-                    ForEach(Array(["Bass", "Mid", "Treble"].enumerated()), id: \.offset) { index, band in
-                        Slider(value: Binding(get: { player.eq[index] }, set: { player.eq[index] = $0 }), in: -12...12) {
-                            Text(band)
-                        }
-                        .accessibilityLabel(band)
+                    .accessibilityLabel("Previous")
+
+                    Button(action: player.toggle) {
+                        Image(systemName: player.intent == .play ? "pause.circle.fill" : "play.circle.fill")
+                            .font(.title2)
+                            .foregroundStyle(.primary)
+                    }
+                    .accessibilityLabel(player.intent == .play ? "Pause" : "Play")
+
+                    Button(action: player.next) {
+                        Image(systemName: "forward.fill")
+                            .font(.body)
+                    }
+                    .accessibilityLabel("Next")
+
+                    Button(action: cycleRepeatMode) {
+                        Image(systemName: repeatIcon)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(player.repeatMode == .off ? Color.secondary : Color.accentColor)
+                    }
+                    .accessibilityLabel("Repeat \(player.repeatMode.rawValue)")
+                }
+                .buttonStyle(.plain)
+
+                PlaybackScrubber(player: player, waveform: waveform, barHeight: 18)
+            }
+            .frame(maxWidth: 440)
+
+            HStack(spacing: 10) {
+                if player.phase == .buffering || player.phase == .preparing || player.phase == .resolving {
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityLabel("Preparing Audio")
+                }
+
+                if player.error != nil {
+                    errorButton
+                }
+
+                if let source = currentSource {
+                    Button { showsSignalPath.toggle() } label: {
+                        SourceBadgePill(kind: source.kind, text: conciseBadge(source: source))
+                    }
+                    .buttonStyle(.plain)
+                    .popover(isPresented: $showsSignalPath) {
+                        SignalPathPopover(sourceName: source.name, sourceKind: source.kind, format: player.format)
                     }
                 }
-                Button("Stop Playback", systemImage: "stop", action: player.stop)
+
+                Button { showsDetails.toggle() } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Playback Settings")
+                .help("Playback Settings")
+
+                Button { showsNowPlaying = true } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open Now Playing")
+                .help("Expand Now Playing")
+            }
+            .frame(minWidth: 140, idealWidth: 200, maxWidth: 230, alignment: .trailing)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+    }
+
+    private var errorButton: some View {
+        Button { showsError.toggle() } label: {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Playback Error")
+        .popover(isPresented: $showsError) {
+            VStack(alignment: .leading, spacing: 6) {
+                Label("Playback Issue", systemImage: "exclamationmark.triangle.fill")
+                    .font(.headline)
+                    .foregroundStyle(.orange)
+                Text(player.error ?? "")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             .padding()
-            .frame(minWidth: 240)
+            .frame(width: 240, alignment: .leading)
+        }
+    }
+
+    private var repeatIcon: String {
+        player.repeatMode == .one ? "repeat.1" : "repeat"
+    }
+
+    private func cycleRepeatMode() {
+        switch player.repeatMode {
+        case .off: player.repeatMode = .all
+        case .all: player.repeatMode = .one
+        case .one: player.repeatMode = .off
+        }
+    }
+
+    private func conciseBadge(source: Source) -> String {
+        if let format = player.format, !format.isEmpty {
+            return format.components(separatedBy: " · ").first ?? source.name
+        }
+        return source.name
+    }
+
+    @ViewBuilder private var trackSummary: some View {
+        if let entry = player.current {
+            Button { showsNowPlaying = true } label: {
+                HStack(spacing: 10) {
+                    TrackCover(model: model, reference: entry.reference, points: 44)
+                        .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(entry.display.title)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                        if !entry.display.artists.isEmpty {
+                            Text(entry.display.artists.joined(separator: ", "))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Opens Now Playing")
+        } else {
+            Text("No Song Playing").font(.headline)
+        }
+    }
+}
+
+private struct PlaybackInspector: View {
+    private enum Panel { case queue, lyrics }
+    @State private var panel: Panel = .queue
+    let model: AppModel
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Picker("Playback Panel", selection: $panel) {
+                Text("Queue").tag(Panel.queue)
+                Text("Lyrics").tag(Panel.lyrics)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(12)
+            Divider()
+            switch panel {
+            case .queue:
+                QueueView(model: model, player: model.playback)
+            case .lyrics:
+                if let entry = model.playback.current {
+                    TrackLyricsPanel(model: model, entry: entry)
+                        .id(entry.id)
+                        .padding(16)
+                } else {
+                    ContentUnavailableView("No Song Playing", systemImage: "music.note")
+                }
+            }
         }
     }
 }
 
 private struct QueueView: View {
+    let model: AppModel
     @Bindable var player: PlaybackCoordinator
 
     var body: some View {
-        VStack(alignment: .leading) {
-            HStack {
-                Text("Queue").font(.headline)
-                Spacer()
-                Button("Shuffle", systemImage: "shuffle", action: player.toggleShuffle)
-                    .tint(player.shuffle ? .accentColor : .secondary)
-                    .labelStyle(.iconOnly)
-                Picker("Repeat", selection: $player.repeatMode) {
-                    ForEach(PlaybackCoordinator.Repeat.allCases, id: \.self) { Text($0.rawValue.capitalized).tag($0) }
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Button(action: player.toggleShuffle) {
+                    Label("Shuffle", systemImage: "shuffle")
+                        .font(.caption.weight(.medium))
+                        .frame(maxWidth: .infinity)
                 }
-                .fixedSize()
+                .buttonStyle(.bordered)
+                .tint(player.shuffle ? Color.accentColor : .secondary)
+
+                Menu {
+                    ForEach(PlaybackCoordinator.Repeat.allCases, id: \.self) { mode in
+                        Button {
+                            player.repeatMode = mode
+                        } label: {
+                            Label(mode.rawValue.capitalized, systemImage: player.repeatMode == mode ? "checkmark" : "")
+                        }
+                    }
+                } label: {
+                    Label("Repeat: \(player.repeatMode.rawValue.capitalized)", systemImage: player.repeatMode == .one ? "repeat.1" : "repeat")
+                        .font(.caption.weight(.medium))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .tint(player.repeatMode == .off ? .secondary : Color.accentColor)
             }
-            .padding()
+            .padding(12)
+
+            Divider()
+
             List(player.queue) { entry in
+                let isCurrent = player.current?.id == entry.id
                 Button { player.select(entry) } label: {
-                    Label(entry.display.title, systemImage: player.current?.id == entry.id ? "speaker.wave.2" : "music.note")
+                    HStack(spacing: 10) {
+                        TrackCover(model: model, reference: entry.reference, points: 34)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(entry.display.title)
+                                .font(.subheadline.weight(isCurrent ? .semibold : .regular))
+                                .foregroundStyle(isCurrent ? Color.accentColor : Color.primary)
+                                .lineLimit(1)
+                            if !entry.display.artists.isEmpty {
+                                Text(entry.display.artists.joined(separator: ", "))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer(minLength: 4)
+                        if isCurrent {
+                            Image(systemName: "waveform")
+                                .font(.caption)
+                                .foregroundStyle(Color.accentColor)
+                        }
+                    }
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(isCurrent ? .isSelected : [])
+            }
+            .listStyle(.plain)
+            .overlay {
+                if player.queue.isEmpty { ContentUnavailableView("Queue Is Empty", systemImage: "list.bullet") }
             }
         }
     }
@@ -535,13 +1126,18 @@ private struct TrackEditor: View {
     var body: some View {
         NavigationStack {
             Form {
-                Picker("Field", selection: $field) {
-                    ForEach(TrackTextField.allCases) { Text($0.rawValue.capitalized).tag($0) }
+                Section {
+                    Picker("Field", selection: $field) {
+                        ForEach(TrackTextField.allCases) { Text($0.rawValue.capitalized).tag($0) }
+                    }
+                    TextField(field.rawValue.capitalized, text: $value)
                 }
-                TextField(field.rawValue.capitalized, text: $value)
-                Button("Use Source Value") { save(.inherit) }
-                if field != .title { Button("Clear Field") { save(.clear) } }
+                Section {
+                    Button("Use Source Value") { save(.inherit) }
+                    if field != .title { Button("Clear Field", role: .destructive) { save(.clear) } }
+                }
             }
+            .formStyle(.grouped)
             .navigationTitle("Edit Metadata")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
@@ -559,7 +1155,7 @@ private struct TrackEditor: View {
             }
         }
         #if os(macOS)
-        .frame(width: 360, height: 220)
+        .frame(width: 380, height: 260)
         #endif
     }
 
@@ -581,6 +1177,7 @@ private struct SourceSheet: View {
     @Environment(\.openURL) private var openURL
     let model: AppModel
     var reconnecting: Source? = nil
+    @State private var selectedKind: SourceKind = .local
     @State private var importType: ImportType?
     @State private var inFlight: Task<Void, Never>?
     @State private var servers: [PlexAPI.Server] = []
@@ -593,98 +1190,175 @@ private struct SourceSheet: View {
 
     private enum ImportType { case folder, files }
 
+    private var activeKind: SourceKind { reconnecting?.kind ?? selectedKind }
+
     var body: some View {
         NavigationStack {
-            Form {
-                if reconnecting == nil || reconnecting?.kind == .local {
-                    Section("Local Music") {
-                        Button("Reference Folder", systemImage: "folder") { importType = .folder }
-                        Button("Import Audio Files", systemImage: "square.and.arrow.down") { importType = .files }
+            VStack(spacing: 0) {
+                if reconnecting == nil {
+                    Picker("Source Type", selection: $selectedKind) {
+                        Text("Local").tag(SourceKind.local)
+                        Text("WebDAV").tag(SourceKind.webDAV)
+                        Text("Plex").tag(SourceKind.plex)
+                        Text("Apple Music").tag(SourceKind.appleMusic)
                     }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .padding([.horizontal, .top], 16)
+                    .padding(.bottom, 8)
                 }
-                if reconnecting == nil || reconnecting?.kind == .webDAV {
-                    Section("WebDAV") {
-                        if reconnecting == nil { TextField("Name", text: $name) }
-                        TextField("Server URL", text: $address)
-                        TextField("Username", text: $username)
-                        SecureField("Password", text: $password)
-                        Picker("Scan Metadata", selection: $tagMode) { WebDAVTagPickerOptions() }
-                        Button("Connect WebDAV") {
-                            start {
-                                await model.addWebDAV(name: name, address: address, username: username, password: password,
-                                                      tagMode: tagMode, reconnecting: reconnecting)
-                                dismiss()
-                            }
+
+                Form {
+                    switch activeKind {
+                    case .local:
+                        Section {
+                            Button("Reference Folder…", systemImage: "folder.badge.plus") { importType = .folder }
+                            Button("Import Audio Files…", systemImage: "square.and.arrow.down") { importType = .files }
+                        } header: {
+                            Text("Local Music")
+                        } footer: {
+                            Text("Referenced folders stay in place without duplicating files; imported files are copied into Overtone.")
                         }
-                        .disabled(address.isEmpty)
-                    }
-                }
-                if reconnecting == nil || reconnecting?.kind == .plex || reconnecting?.kind == .appleMusic {
-                    Section("Online Services") {
-                        if reconnecting == nil || reconnecting?.kind == .appleMusic {
-                            Button("Connect Apple Music", systemImage: "music.note") {
-                                start { await model.addAppleMusic(reconnecting: reconnecting); dismiss() }
+
+                    case .webDAV:
+                        Section("Connection") {
+                            if reconnecting == nil {
+                                TextField("Name", text: $name, prompt: Text("Home NAS"))
                             }
+                            TextField("Server URL", text: $address, prompt: Text("https://…"))
+                            TextField("Username", text: $username)
+                            SecureField("Password", text: $password)
                         }
-                        if reconnecting == nil || reconnecting?.kind == .plex {
+                        Section {
+                            Picker("Scan Metadata", selection: $tagMode) { WebDAVTagPickerOptions() }
+                        } footer: {
+                            Text("Paths Only avoids downloading audio bytes during scanning and reads tags lazily on playback.")
+                        }
+
+                    case .plex:
+                        Section {
                             if servers.isEmpty {
-                                Button("Authorize Plex", systemImage: "server.rack", action: authorizePlex)
+                                Button("Authorize Plex…", systemImage: "server.rack", action: authorizePlex)
                             } else {
                                 ForEach(servers) { server in
-                                    Button(server.name) { start { await model.addPlex(server, reconnecting: reconnecting); dismiss() } }
+                                    Button(server.name, systemImage: "server.rack") {
+                                        connect { try await model.addPlex(server, reconnecting: reconnecting) }
+                                    }
                                 }
                             }
+                        } header: {
+                            Text("Plex Media Server")
+                        } footer: {
+                            Text("Sign in to discover your Plex music libraries, loudness levels, and playback statistics.")
+                        }
+
+                    case .appleMusic:
+                        Section {
+                            Button("Connect Apple Music", systemImage: "music.note") {
+                                connect { try await model.addAppleMusic(reconnecting: reconnecting) }
+                            }
+                        } header: {
+                            Text("Apple Music")
+                        } footer: {
+                            Text("Integrates your Apple Music library and catalog into Overtone's unified queue.")
+                        }
+                    }
+
+                    if let error {
+                        Section {
+                            Label(error, systemImage: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.red)
+                                .font(.caption)
                         }
                     }
                 }
-                if let error { Text(error).foregroundStyle(.red) }
+                .formStyle(.grouped)
             }
             .disabled(inFlight != nil)
-            .overlay { if inFlight != nil { ProgressView().padding().background(.regularMaterial, in: .rect(cornerRadius: 8)) } }
+            .overlay {
+                if inFlight != nil {
+                    ProgressView()
+                        .padding(16)
+                        .background(.regularMaterial, in: .rect(cornerRadius: 12))
+                }
+            }
             .navigationTitle(reconnecting?.name ?? "Add Source")
             .onAppear {
                 if let reconnecting {
+                    selectedKind = reconnecting.kind
                     address = reconnecting.endpoint?.absoluteString ?? ""
                     tagMode = reconnecting.tagMode
                 }
             }
-            .toolbar { Button("Done", action: { dismiss() }) }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(inFlight == nil ? "Done" : "Cancel") {
+                        inFlight?.cancel()
+                        dismiss()
+                    }
+                }
+                if activeKind == .webDAV {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Connect") {
+                            connect {
+                                try await model.addWebDAV(name: name, address: address, username: username, password: password,
+                                                         tagMode: tagMode, reconnecting: reconnecting)
+                            }
+                        }
+                        .disabled(address.isEmpty || inFlight != nil)
+                    }
+                }
+            }
             .fileImporter(isPresented: Binding(get: { importType != nil }, set: { if !$0 { importType = nil } }),
                           allowedContentTypes: importType == .folder ? [.folder] : [.audio] + [UTType(filenameExtension: "opus")].compactMap { $0 },
                           allowsMultipleSelection: importType == .files) { result in
                 switch result {
                 case let .success(urls):
-                    start {
-                        if let first = urls.first, first.hasDirectoryPath { await model.addFolder(first, reconnecting: reconnecting) }
-                        else { await model.importFiles(urls, reconnecting: reconnecting) }
-                        dismiss()
+                    connect {
+                        if let first = urls.first, first.hasDirectoryPath { try await model.addFolder(first, reconnecting: reconnecting) }
+                        else { try await model.importFiles(urls, reconnecting: reconnecting) }
                     }
                 case let .failure(failure): error = safeDescription(failure)
                 }
             }
         }
         #if os(macOS)
-        .frame(minWidth: 410, minHeight: 470)
+        .frame(width: 460, height: 420)
         #endif
         .onDisappear { inFlight?.cancel() }
     }
 
-    private func start(_ operation: @escaping @MainActor () async -> Void) {
+    private func connect(_ operation: @escaping @MainActor () async throws -> Void) {
+        start {
+            try await operation()
+            try Task.checkCancellation()
+            dismiss()
+        }
+    }
+
+    private func start(_ operation: @escaping @MainActor () async throws -> Void) {
+        guard inFlight == nil else { return }
+        error = nil
         inFlight = Task {
             defer { inFlight = nil }
-            await operation()
+            do { try await operation() }
+            catch {
+                if !Task.isCancelled, !(error is CancellationError) { self.error = safeDescription(error) }
+            }
         }
     }
 
     private func authorizePlex() {
         start {
-            do {
-                let pin = try await PlexAPI.pin()
-                openURL(pin.authorizationURL)
-                servers = try await PlexAPI.servers(for: pin).filter { reconnecting == nil || $0.sourceID == reconnecting?.id }
-                if servers.isEmpty { error = "No Plex music servers were found." }
-            } catch is CancellationError {}
-            catch { self.error = safeDescription(error) }
+            let pin = try await PlexAPI.pin()
+            try Task.checkCancellation()
+            openURL(pin.authorizationURL)
+            let discovered = try await PlexAPI.servers(for: pin)
+            try Task.checkCancellation()
+            servers = discovered.filter { reconnecting == nil || $0.sourceID == reconnecting?.id }
+            if servers.isEmpty {
+                error = reconnecting == nil ? "No Plex music servers were found." : "The original Plex server was not found."
+            }
         }
     }
 }

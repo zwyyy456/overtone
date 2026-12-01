@@ -1,5 +1,6 @@
 import CloudKit
 import Foundation
+import OvertoneCore
 
 struct CloudLibraryAccess {
     let identifier: String

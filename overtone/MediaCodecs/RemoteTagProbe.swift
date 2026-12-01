@@ -1,4 +1,5 @@
 import Foundation
+import OvertoneCore
 
 struct ProbedTags: Codable, Sendable, Equatable {
     var title: String?

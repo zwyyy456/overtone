@@ -4,7 +4,7 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-struct TrackArtwork: Codable, Sendable {
+final class TrackArtwork: Codable, Sendable {
     struct Tint: Codable, Sendable {
         let red: Double
         let green: Double
@@ -13,6 +13,11 @@ struct TrackArtwork: Codable, Sendable {
 
     let hash: String
     let tint: Tint?
+
+    init(hash: String, tint: Tint?) {
+        self.hash = hash
+        self.tint = tint
+    }
 
     func originalName() -> String { hash + ".original" }
     func thumbnailName(at pixels: Int) -> String { "\(hash)-\(pixels)-v1.png" }
@@ -24,32 +29,60 @@ actor ArtworkStore {
     }
 
     let directory: URL
+    private let recentArtwork: NSCache<NSString, TrackArtwork> = {
+        let cache = NSCache<NSString, TrackArtwork>()
+        cache.countLimit = 512
+        return cache
+    }()
 
     init(directory: URL) { self.directory = directory }
 
+    func storeEmbedded(from file: TrackFile, pixels: Int) async throws -> TrackArtwork? {
+        guard let bytes = try await file.embeddedArtwork() else { return nil }
+        return try store(bytes, pixels: pixels)
+    }
+
     func store(_ bytes: Data, pixels: Int) throws -> TrackArtwork? {
         try Task.checkCancellation()
-        guard let source = CGImageSourceCreateWithData(bytes as CFData, nil),
-              let image = Self.thumbnail(from: source, pixels: pixels)
-        else { return nil }
         let hash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        if let cached = recentArtwork.object(forKey: hash as NSString), exists(cached.originalName()),
+           try createThumbnail(for: cached, pixels: pixels) { return cached }
+
+        guard let source = CGImageSourceCreateWithData(bytes as CFData, nil) else { return nil }
         let tint = Self.thumbnail(from: source, pixels: 64).flatMap(Self.tint)
         let artwork = TrackArtwork(hash: hash, tint: tint)
+        let thumbnail = artwork.thumbnailName(at: pixels)
+        let image: CGImage?
+        if exists(thumbnail) {
+            image = nil
+        } else {
+            guard let rendered = Self.thumbnail(from: source, pixels: pixels) else { return nil }
+            image = rendered
+        }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try write(bytes, as: artwork.originalName())
-        try write(image, as: artwork.thumbnailName(at: pixels))
-        if pixels != 160 {
-            if let small = Self.thumbnail(from: source, pixels: 160) { try write(small, as: artwork.thumbnailName(at: 160)) }
+        if let image { try write(image, as: thumbnail) }
+        let listThumbnail = artwork.thumbnailName(at: 160)
+        if pixels != 160, !exists(listThumbnail), let small = Self.thumbnail(from: source, pixels: 160) {
+            try write(small, as: listThumbnail)
         }
+        recentArtwork.setObject(artwork, forKey: hash as NSString)
         return artwork
     }
 
     func createThumbnail(for cached: TrackArtwork, pixels: Int) throws -> Bool {
+        let thumbnail = cached.thumbnailName(at: pixels)
+        if exists(thumbnail) { return true }
+        try Task.checkCancellation()
         let original = directory.appending(component: cached.originalName())
         guard let source = CGImageSourceCreateWithURL(original as CFURL, nil),
               let image = Self.thumbnail(from: source, pixels: pixels) else { return false }
-        try write(image, as: cached.thumbnailName(at: pixels))
+        try write(image, as: thumbnail)
         return true
+    }
+
+    private func exists(_ name: String) -> Bool {
+        FileManager.default.fileExists(atPath: directory.appending(component: name).path)
     }
 
     private func write(_ bytes: Data, as name: String) throws {

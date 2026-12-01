@@ -12,24 +12,27 @@ struct OvertoneApp: App {
         WindowGroup {
             ContentView(model: model)
                 .task { await model.start() }
-                .onChange(of: scenePhase) {
-                    #if os(iOS)
-                    if scenePhase == .background { refreshExternalFolders = true }
-                    if scenePhase == .active, refreshExternalFolders {
-                        refreshExternalFolders = false
-                        model.refreshExternalFolders()
-                    }
-                    #endif
-                    if scenePhase == .active { Task { await model.refreshCloudAccount() } }
+        }
+        .onChange(of: scenePhase, initial: true) {
+            if scenePhase == .background { model.checkpointPlaybackQueue() }
+            #if os(iOS)
+            if scenePhase == .background {
+                refreshExternalFolders = true
+                model.setScanningForeground(false)
+            }
+            if scenePhase == .active {
+                if refreshExternalFolders {
+                    refreshExternalFolders = false
+                    model.refreshExternalFolders()
                 }
-                #if os(iOS)
-                .onAppear { model.playback.observeAudioSession() }
-                #endif
+                model.setScanningForeground(true)
+            }
+            #endif
+            if scenePhase == .active { Task { await model.refreshCloudAccount() } }
         }
         #if os(macOS)
         MenuBarExtra("Overtone", systemImage: "music.note") {
-            PlayerBar(model: model)
-                .frame(width: 340)
+            MenuBarPlayerView(model: model)
         }
         .menuBarExtraStyle(.window)
         #endif

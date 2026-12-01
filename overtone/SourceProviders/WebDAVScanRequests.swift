@@ -1,4 +1,5 @@
 import Foundation
+import OvertoneCore
 
 enum WebDAVTagMode: Int, CaseIterable, Identifiable, Sendable {
     case paths = 0
@@ -11,8 +12,12 @@ struct WebDAVItemMetadata: Codable, Sendable {
     var etag: String?
 }
 
-actor WebDAVTags {
-    enum Backoff: Error { case retryAfter(TimeInterval), deferred }
+actor WebDAVScanRequests {
+    enum Backoff: LocalizedError {
+        case retryAfter(TimeInterval), deferred
+
+        var errorDescription: String? { "The WebDAV server is busy. Try scanning again later." }
+    }
 
     private let clock = ContinuousClock()
     private var nextRequest: ContinuousClock.Instant?
@@ -24,6 +29,17 @@ actor WebDAVTags {
     }
 
     deinit { session.invalidateAndCancel() }
+
+    func directory(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        try checkBackoff()
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw LibraryError.invalidResponse }
+        if let seconds = HTTPPolicy.busyDelay(for: http) {
+            postponeRequests(by: seconds)
+            throw Backoff.deferred
+        }
+        return (data, http)
+    }
 
     func probe(_ request: URLRequest, revision: String, mode: WebDAVTagMode) async throws -> MetadataProbeResult {
         let budget = ProbeBudget(maxPayloadBytes: mode.rawValue)
@@ -38,7 +54,7 @@ actor WebDAVTags {
         while true {
             try Task.checkCancellation()
             let now = clock.now
-            if let retryAt, retryAt > now { throw Backoff.deferred }
+            try checkBackoff()
             if now >= deadline { throw TagProbeIssue.budget }
             if let nextRequest, nextRequest > now {
                 try await clock.sleep(until: min(nextRequest, deadline))
@@ -55,9 +71,7 @@ actor WebDAVTags {
                 group.addTask {
                     try await RangeResponse.read(range, request: request, in: session, revision: revision, total: length) { response in
                         if response.statusCode == 200, length == nil { throw TagProbeIssue.noRange }
-                        if [429, 503].contains(response.statusCode) {
-                            throw Backoff.retryAfter(HTTPPolicy.retryAfter(response.value(forHTTPHeaderField: "Retry-After"), default: 5))
-                        }
+                        if let seconds = HTTPPolicy.busyDelay(for: response) { throw Backoff.retryAfter(seconds) }
                     }
                 }
                 group.addTask {
@@ -68,10 +82,17 @@ actor WebDAVTags {
                 return try await group.next()!
             }
         } catch let Backoff.retryAfter(seconds) {
-            let until = clock.now + .seconds(seconds)
-            retryAt = max(retryAt ?? until, until)
+            postponeRequests(by: seconds)
             throw Backoff.deferred
         }
     }
 
+    private func checkBackoff() throws {
+        if let retryAt, retryAt > clock.now { throw Backoff.deferred }
+    }
+
+    private func postponeRequests(by seconds: TimeInterval) {
+        let until = clock.now + .seconds(seconds)
+        retryAt = max(retryAt ?? until, until)
+    }
 }

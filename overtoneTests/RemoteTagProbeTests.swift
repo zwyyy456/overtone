@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import OvertoneCore
 @testable import overtone
 
 struct RemoteTagProbeTests {

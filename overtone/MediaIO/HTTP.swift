@@ -27,7 +27,12 @@ struct Credential: Codable, Sendable {
     func save(_ id: UUID, space: UUID? = nil) throws {
         let query = Self.key(id, space: space)
         let data = try JSONEncoder().encode(self)
-        let values = [kSecValueData as String: data]
+        #if os(iOS)
+        let accessibility = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        #else
+        let accessibility = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        #endif
+        let values: [String: Any] = [kSecValueData as String: data, kSecAttrAccessible as String: accessibility]
         let status = SecItemUpdate(query as CFDictionary, values as CFDictionary)
         if status == errSecItemNotFound {
             guard SecItemAdd(query.merging(values) { _, value in value } as CFDictionary, nil) == errSecSuccess
@@ -75,6 +80,11 @@ final class HTTPPolicy: NSObject, URLSessionTaskDelegate {
         return fallback
     }
 
+    static func busyDelay(for response: HTTPURLResponse) -> TimeInterval? {
+        guard [429, 503].contains(response.statusCode) else { return nil }
+        return retryAfter(response.value(forHTTPHeaderField: "Retry-After"), default: 5)
+    }
+
     static func collect(_ body: URLSession.AsyncBytes, limit: Int) async throws -> Data {
         var data = Data()
         for try await byte in body {
@@ -111,6 +121,7 @@ final class HTTPPolicy: NSObject, URLSessionTaskDelegate {
         }
         guard request.httpMethod == "GET" else { return nil }
         var redirected = URLRequest(url: target)
+        if let serviceType = task.originalRequest?.networkServiceType { redirected.networkServiceType = serviceType }
         redirected.setValue(task.originalRequest?.value(forHTTPHeaderField: "Range"), forHTTPHeaderField: "Range")
         redirected.setValue(task.originalRequest?.value(forHTTPHeaderField: "If-Range"), forHTTPHeaderField: "If-Range")
         redirected.setValue("identity", forHTTPHeaderField: "Accept-Encoding")

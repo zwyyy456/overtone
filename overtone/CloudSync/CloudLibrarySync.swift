@@ -9,14 +9,15 @@ actor CloudLibrarySync: CKSyncEngineDelegate {
     private let account: CKRecord.ID
     private let zoneID = CKRecordZone.ID(zoneName: "OvertoneLibrary", ownerName: CKCurrentUserDefaultName)
     private let onLibraryChange: @Sendable () async -> Void
-    private let onAccountChange: @Sendable () async -> Void
+    private let onAccountChange: @Sendable (CloudLibrarySync) async -> Void
     private let logger = Logger(subsystem: "tech.hyperseek.overtone", category: "cloud")
     private var engine: CKSyncEngine?
     private var outbox: Task<Void, Never>?
+    private var stopped = false
 
     init(library: Library, container: CKContainer, account: CKRecord.ID,
          onLibraryChange: @escaping @Sendable () async -> Void,
-         onAccountChange: @escaping @Sendable () async -> Void) {
+         onAccountChange: @escaping @Sendable (CloudLibrarySync) async -> Void) {
         self.library = library
         self.container = container
         self.account = account
@@ -25,10 +26,11 @@ actor CloudLibrarySync: CKSyncEngineDelegate {
     }
 
     func start() async throws -> Bool {
-        guard try await container.userRecordID() == account else { return false }
+        guard !stopped, try await container.userRecordID() == account else { return false }
         let serialization = try await library.cloudSerialization().map {
             try JSONDecoder().decode(CKSyncEngine.State.Serialization.self, from: $0)
         }
+        guard !stopped else { return false }
         let configuration = CKSyncEngine.Configuration(database: container.privateCloudDatabase,
                                                        stateSerialization: serialization, delegate: self)
         let engine = CKSyncEngine(configuration)
@@ -51,7 +53,10 @@ actor CloudLibrarySync: CKSyncEngineDelegate {
         return true
     }
 
+    var isRunning: Bool { engine != nil }
+
     func stop() async {
+        stopped = true
         guard let engine else { return }
         self.engine = nil
         outbox?.cancel()
@@ -78,18 +83,26 @@ actor CloudLibrarySync: CKSyncEngineDelegate {
             return CloudKey(name: id.recordName)
         }
         do {
-            let batch = Array(keys.prefix(150))
-            let uploads = try await library.cloudPrepare(batch)
-            guard engine === syncEngine else { return nil }
-            let present = Set(uploads.map(\.record.key))
-            let clean = batch.filter { !present.contains($0) }.map {
-                CKSyncEngine.PendingRecordZoneChange.saveRecord(recordID(for: $0))
+            for start in stride(from: 0, to: keys.count, by: 150) {
+                let batch = Array(keys[start..<min(start + 150, keys.count)])
+                var uploads = try await library.cloudPrepare(batch)
+                guard engine === syncEngine else { return nil }
+                let present = Set(uploads.map(\.record.key))
+                let clean = batch.filter { !present.contains($0) }
+                if !clean.isEmpty {
+                    syncEngine.state.remove(pendingRecordZoneChanges: clean.map { .saveRecord(recordID(for: $0)) })
+                    // An edit may have arrived while the old registration was still present.
+                    let edited = try await library.cloudPrepare(clean)
+                    guard engine === syncEngine else { return nil }
+                    register(edited.map(\.record.key))
+                    uploads += edited
+                }
+                guard !uploads.isEmpty else { continue }
+                return CKSyncEngine.RecordZoneChangeBatch(recordsToSave: try uploads.map {
+                    try CloudRecordCodec.make($0, zoneID: zoneID)
+                })
             }
-            if !clean.isEmpty { syncEngine.state.remove(pendingRecordZoneChanges: clean) }
-            guard !uploads.isEmpty else { return nil }
-            return CKSyncEngine.RecordZoneChangeBatch(recordsToSave: try uploads.map {
-                try CloudRecordCodec.make($0, zoneID: zoneID)
-            })
+            return nil
         } catch {
             stopForStorageFailure(error)
             return nil
@@ -107,35 +120,41 @@ actor CloudLibrarySync: CKSyncEngineDelegate {
                 case let .signIn(currentUser) where currentUser == account: break
                 default:
                     suspend(syncEngine)
-                    Task { await onAccountChange() }
+                    Task { await onAccountChange(self) }
                 }
             case let .fetchedRecordZoneChanges(changes):
                 guard (try? await container.userRecordID()) == account else {
                     if engine === syncEngine {
                         suspend(syncEngine)
-                        Task { await onAccountChange() }
+                        Task { await onAccountChange(self) }
                     }
                     return
                 }
                 guard engine === syncEngine else { return }
                 var changed = false
                 for modification in changes.modifications {
+                    guard engine === syncEngine else { return }
                     changed = try await receive(modification.record) || changed
                 }
-                if changed { await onLibraryChange() }
+                if changed, engine === syncEngine { await onLibraryChange() }
             case let .sentRecordZoneChanges(changes):
+                guard (try? await container.userRecordID()) == account, engine === syncEngine else { return }
                 let savedKeys = try await acknowledge(changes.savedRecords)
                 var retryKeys = savedKeys
                 var changed = false
                 for failure in changes.failedRecordSaves where failure.error.code == .serverRecordChanged {
+                    guard engine === syncEngine else { return }
                     if let server = failure.error.userInfo[CKRecordChangedErrorServerRecordKey] as? CKRecord,
+                       server.recordID == failure.record.recordID,
+                       let serverTag = server.recordChangeTag, serverTag != failure.record.recordChangeTag,
                        try await receive(server), let key = CloudKey(name: server.recordID.recordName) {
                         retryKeys.insert(key)
                         changed = true
                     }
                 }
-                if changed { await onLibraryChange() }
+                if changed, engine === syncEngine { await onLibraryChange() }
                 let pending = try await library.cloudPendingKeys()
+                guard engine === syncEngine else { return }
                 register(pending.filter { retryKeys.contains($0) })
             default:
                 break
@@ -161,7 +180,8 @@ actor CloudLibrarySync: CKSyncEngineDelegate {
             logger.warning("Ignoring an unsupported iCloud record format.")
             return false
         }
-        try await library.cloudReceive(payload, systemFields: CloudRecordCodec.systemFields(record))
+        try await library.cloudReceive(payload, systemFields: CloudRecordCodec.systemFields(record),
+                                       modifiedAt: record.modificationDate?.timeIntervalSince1970)
         return true
     }
 
@@ -170,7 +190,8 @@ actor CloudLibrarySync: CKSyncEngineDelegate {
         for record in records where record.recordID.zoneID == zoneID && record.recordType == CloudRecordCodec.type {
             guard let key = CloudKey(name: record.recordID.recordName),
                   let revision = (record["revision"] as? NSNumber)?.int64Value else { continue }
-            try await library.cloudAcknowledge(key, revision: revision, systemFields: CloudRecordCodec.systemFields(record))
+            try await library.cloudAcknowledge(key, revision: revision, systemFields: CloudRecordCodec.systemFields(record),
+                                               modifiedAt: record.modificationDate?.timeIntervalSince1970)
             keys.insert(key)
         }
         return keys
@@ -186,6 +207,7 @@ actor CloudLibrarySync: CKSyncEngineDelegate {
     }
 
     private func suspend(_ engine: CKSyncEngine) {
+        stopped = true
         self.engine = nil
         outbox?.cancel()
         outbox = nil

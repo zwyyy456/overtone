@@ -2,9 +2,33 @@ import AVFoundation
 import Foundation
 import Testing
 import Synchronization
+import OvertoneCore
 @testable import overtone
 
 struct MP3StreamTests {
+    @Test func plexDecisionAndStartShareOneSessionPerOffset() async throws {
+        var base = URLRequest(url: URL(string: "https://fixture.invalid/music/:/transcode/universal/")!)
+        base.setValue("application/json", forHTTPHeaderField: "Accept")
+        let plex = PlexMP3(baseRequest: base, trackPath: "/library/metadata/34")
+
+        var previousID: String?
+        for offset in [0.0, 9.0] {
+            let stream = try await plex.open(at: offset, makeSession: session)
+            defer { stream.transport.invalidateAndCancel() }
+            let url = try #require(stream.request.url)
+            let query = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
+            let id = try #require(stream.request.value(forHTTPHeaderField: "X-Plex-Session-Identifier"))
+            #expect(id != previousID)
+            #expect(url.lastPathComponent == "start.mp3")
+            #expect(query.contains(.init(name: "session", value: id)))
+            #expect(query.contains(.init(name: "offset", value: String(offset))))
+            #expect(stream.request.value(forHTTPHeaderField: "Accept") == "audio/mpeg")
+            previousID = id
+        }
+        let unsupported = PlexMP3(baseRequest: base, trackPath: "/library/metadata/35")
+        await #expect(throws: PlaybackFailure.self) { _ = try await unsupported.open(at: 9, makeSession: session) }
+    }
+
     @Test func decodesSequentialMP3ThroughEndOfStream() async throws {
         let decoder = MP3StreamDecoder(session: session(), end: {})
         defer { decoder.cancel() }
@@ -34,6 +58,17 @@ struct MP3StreamTests {
         }
     }
 
+    @Test(.timeLimit(.minutes(1))) func unrecognizedLiveStreamClosesAtTheFormatProbeLimit() async {
+        let ends = Mutex(0)
+        let decoder = MP3StreamDecoder(session: session(), end: { ends.withLock { $0 += 1 } })
+        await #expect(throws: LibraryError.self) {
+            _ = try await decoder.open(request("oversized-id3"), duration: 1.25)
+        }
+        #expect(ends.withLock { $0 } == 1)
+        decoder.cancel()
+        #expect(ends.withLock { $0 } == 1)
+    }
+
     @MainActor @Test func nativeRestartsSequentialPlaybackAtTheNewOffset() async throws {
         let offsets = Mutex<[Double]>([])
         let endedOffsets = Mutex<[Double]>([])
@@ -61,7 +96,7 @@ struct MP3StreamTests {
 
         for (generation, offset) in [0.0, 0.5].enumerated() {
             try await native.prepare(resource, entryID: UUID(), at: offset, generation: UInt64(generation + 1),
-                                     ended: {}, failed: { _ in Issue.record("Sequential playback failed") },
+                                     ended: {}, failed: { _, _ in Issue.record("Sequential playback failed") },
                                      buffering: { _ in }, advanced: { _ in Issue.record("Unexpected lookahead") })
             #expect(native.position == offset)
             #expect(!native.supportsLookahead)
@@ -97,10 +132,38 @@ private final class MP3Fixture: URLProtocol, @unchecked Sendable {
 
     override func startLoading() {
         let url = request.url!
+        if url.lastPathComponent == "decision" {
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let id = request.value(forHTTPHeaderField: "X-Plex-Session-Identifier")
+            let valid = id != nil && query.contains(.init(name: "session", value: id))
+                && query.contains(.init(name: "protocol", value: "http"))
+                && query.contains(.init(name: "directPlay", value: "0"))
+                && query.contains(.init(name: "directStream", value: "0"))
+                && request.value(forHTTPHeaderField: "X-Plex-Client-Profile-Name") == "Generic"
+                && request.value(forHTTPHeaderField: "X-Plex-Client-Profile-Extra")?.contains("container=mp3") == true
+            let mp3 = query.contains(.init(name: "path", value: "/library/metadata/34"))
+            let codec = mp3 ? "mp3" : "aac"
+            let body = Data("""
+                {"MediaContainer":{"Metadata":[{"Media":[{"audioCodec":"\(codec)","container":"\(codec)","Part":[{"decision":"transcode"}]}]}]}}
+                """.utf8)
+            let response = HTTPURLResponse(url: url, statusCode: valid ? 200 : 400, httpVersion: "HTTP/1.1",
+                                           headerFields: ["Content-Type": "application/json"])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: body)
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
         let type = url.lastPathComponent == "hls" ? "application/vnd.apple.mpegurl" : "audio/mpeg"
         let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
                                        headerFields: ["Content-Type": type])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if url.lastPathComponent == "oversized-id3" {
+            // ID3v2 declares a 512 KiB tag. Send only 256 KiB and keep the HTTP stream open.
+            var data = Data([0x49, 0x44, 0x33, 4, 0, 0, 0, 32, 0, 0])
+            data.append(Data(repeating: 0, count: 256 * 1_024 - data.count))
+            client?.urlProtocol(self, didLoad: data)
+            return
+        }
         do {
             let data: Data
             if url.lastPathComponent == "mp3" {

@@ -1,29 +1,32 @@
 import Foundation
+import OvertoneCore
 
 actor WebDAVSource: MusicSourceProvider {
     let source: Source
     let resources: PlaybackResources
-    private let session = HTTPPolicy.session()
+    private let scanRequests: WebDAVScanRequests
     private let onPlaybackBytes: (@Sendable (SourceItemRef, RangeResponse) -> Void)?
     private var directories: [URL] = []
     private var visited: Set<URL> = []
     private var pending: [SourceTrackSnapshot] = []
     private var page = 0
 
-    init(source: Source, resources: PlaybackResources,
+    init(source: Source, resources: PlaybackResources, scanRequests: WebDAVScanRequests,
          onPlaybackBytes: (@Sendable (SourceItemRef, RangeResponse) -> Void)? = nil) {
         self.source = source
         self.resources = resources
+        self.scanRequests = scanRequests
         self.onPlaybackBytes = onPlaybackBytes
     }
 
-    deinit { session.invalidateAndCancel() }
-
     func capabilities(sourceID: UUID) async throws -> ProviderCapabilities { [] }
 
+    func verifyAccess(using credential: Credential) async throws {
+        _ = try await contents(of: rootURL(), credential: credential, depth: 0)
+    }
+
     func scanPage(_ request: ScanRequest) async throws -> ScanPage {
-        guard let endpoint = source.endpoint, HTTPPolicy.isHTTP(endpoint) else { throw LibraryError.invalidEndpoint }
-        let root = endpoint.absoluteString.hasSuffix("/") ? endpoint : endpoint.appending(component: "", directoryHint: .isDirectory)
+        let root = try rootURL()
         if request.cursor == nil {
             directories = [root]
             visited = [root]
@@ -33,35 +36,12 @@ actor WebDAVSource: MusicSourceProvider {
         let credential = try Credential.load(source.id, space: source.credentialSpace)
         while pending.count < request.limit, let directory = directories.popLast() {
             try Task.checkCancellation()
-            var query = URLRequest(url: directory)
-            query.httpMethod = "PROPFIND"
-            query.setValue("1", forHTTPHeaderField: "Depth")
-            query.setValue("application/xml", forHTTPHeaderField: "Content-Type")
-            query.httpBody = Data("""
-                <?xml version="1.0" encoding="utf-8"?>
-                <propfind xmlns="DAV:"><prop><resourcetype/><getetag/></prop></propfind>
-                """.utf8)
-            credential?.apply(to: &query)
-            let (data, response) = try await session.data(for: query)
-            guard let http = response as? HTTPURLResponse, http.statusCode == 207 else {
-                if (response as? HTTPURLResponse).map({ [401, 403].contains($0.statusCode) }) == true {
-                    throw PlaybackFailure.needsAuthorization(sourceID: source.id)
-                }
-                throw LibraryError.invalidResponse
-            }
-            let entries = try DAVMultistatus.entries(from: data)
-            var containsDirectory = false
-            for entry in entries {
-                guard let url = URL(string: entry.href, relativeTo: http.url ?? directory)?.absoluteURL,
-                      HTTPPolicy.sameOrigin(root, url), url.query == nil, url.fragment == nil else { continue }
-                let rootParts = root.standardized.pathComponents
+            let entries = try await contents(of: directory, credential: credential, depth: 1, serviceType: .background)
+            let rootParts = root.standardized.pathComponents
+            let parentParts = directory.standardized.pathComponents
+            for (url, entry) in entries {
                 let parts = url.standardized.pathComponents
-                let parentParts = directory.standardized.pathComponents
-                if parts == parentParts {
-                    containsDirectory = entry.collection
-                    continue
-                }
-                guard parts.starts(with: rootParts), parts.dropLast().elementsEqual(parentParts) else { continue }
+                guard parts != parentParts else { continue }
                 if entry.collection {
                     let folder = url.absoluteString.hasSuffix("/") ? url : url.appending(component: "", directoryHint: .isDirectory)
                     if visited.insert(folder).inserted { directories.append(folder) }
@@ -74,7 +54,6 @@ actor WebDAVSource: MusicSourceProvider {
                         providerRevision: entry.etag, metadataJSON: try JSONEncoder().encode(WebDAVItemMetadata(etag: entry.etag))))
                 }
             }
-            guard containsDirectory else { throw LibraryError.invalidResponse }
         }
         let items = Array(pending.prefix(request.limit))
         pending.removeFirst(items.count)
@@ -82,6 +61,44 @@ actor WebDAVSource: MusicSourceProvider {
         page += 1
         return ScanPage(items: items, explicitDeletions: [], nextCursor: more ? Data(String(page).utf8) : nil,
                         completion: more ? .morePages : .completeFullScope)
+    }
+
+    private func rootURL() throws -> URL {
+        guard let endpoint = source.endpoint, HTTPPolicy.isHTTP(endpoint) else { throw LibraryError.invalidEndpoint }
+        return endpoint.absoluteString.hasSuffix("/") ? endpoint : endpoint.appending(component: "", directoryHint: .isDirectory)
+    }
+
+    private func contents(of directory: URL, credential: Credential?, depth: Int,
+                          serviceType: URLRequest.NetworkServiceType = .default) async throws -> [(URL, DAVMultistatus.Entry)] {
+        var query = URLRequest(url: directory)
+        query.httpMethod = "PROPFIND"
+        query.networkServiceType = serviceType
+        query.setValue(String(depth), forHTTPHeaderField: "Depth")
+        query.setValue("application/xml", forHTTPHeaderField: "Content-Type")
+        query.httpBody = Data("""
+            <?xml version="1.0" encoding="utf-8"?>
+            <propfind xmlns="DAV:"><prop><resourcetype/><getetag/></prop></propfind>
+            """.utf8)
+        credential?.apply(to: &query)
+        let (data, http) = try await scanRequests.directory(query)
+        if [401, 403].contains(http.statusCode) { throw PlaybackFailure.needsAuthorization(sourceID: source.id) }
+        guard http.statusCode == 207 else { throw LibraryError.invalidResponse }
+        let parent = directory.standardized.pathComponents
+        let entries = try DAVMultistatus.entries(from: data).map { entry -> (URL, DAVMultistatus.Entry) in
+            guard let url = URL(string: entry.href, relativeTo: http.url ?? directory)?.absoluteURL,
+                  HTTPPolicy.sameOrigin(directory, url), url.query == nil, url.fragment == nil
+            else { throw LibraryError.invalidResponse }
+            let components = url.standardized.pathComponents
+            let isRoot = components == parent && entry.collection
+            let isChild = depth == 1 && components.dropLast().elementsEqual(parent)
+                && components.last?.contains("/") == false
+            guard isRoot || isChild else { throw LibraryError.invalidResponse }
+            return (url, entry)
+        }
+        guard entries.contains(where: { url, entry in
+            entry.collection && url.standardized.pathComponents == parent
+        }) else { throw LibraryError.invalidResponse }
+        return entries
     }
 
     func resolve(_ reference: SourceItemRef, purpose: ResolvePurpose) async throws -> PlaybackPlan {
@@ -105,6 +122,12 @@ actor WebDAVSource: MusicSourceProvider {
         var request = URLRequest(url: url)
         try Credential.load(source.id, space: source.credentialSpace)?.apply(to: &request)
         return request
+    }
+
+    func probeTags(for reference: SourceItemRef, revision: String) async throws -> MetadataProbeResult {
+        var request = try mediaRequest(for: reference)
+        request.networkServiceType = .background
+        return try await scanRequests.probe(request, revision: revision, mode: source.tagMode)
     }
 }
 

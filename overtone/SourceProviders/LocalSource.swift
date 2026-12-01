@@ -1,16 +1,20 @@
 import AVFoundation
 import Foundation
+import OvertoneCore
 
 actor LocalSource: MusicSourceProvider {
     let source: Source
     let importedRoot: URL
     let resources: PlaybackResources
+    private let cachedSnapshots: @Sendable ([String: String]) async throws -> [String: SourceTrackSnapshot]
     private var paths: [URL] = []
 
-    init(source: Source, importedRoot: URL, resources: PlaybackResources) {
+    init(source: Source, importedRoot: URL, resources: PlaybackResources,
+         cachedSnapshots: @escaping @Sendable ([String: String]) async throws -> [String: SourceTrackSnapshot] = { _ in [:] }) {
         self.source = source
         self.importedRoot = importedRoot
         self.resources = resources
+        self.cachedSnapshots = cachedSnapshots
     }
 
     func capabilities(sourceID: UUID) async throws -> ProviderCapabilities { [.authoritativeFullScan] }
@@ -26,11 +30,21 @@ actor LocalSource: MusicSourceProvider {
         var items: [SourceTrackSnapshot] = []
         let end = min(paths.count, offset + request.limit)
         let rootDepth = root.standardizedFileURL.pathComponents.count
-        for url in paths[offset..<end] {
+        let files = try paths[offset..<end].map { url in
             try Task.checkCancellation()
             let relative = url.standardizedFileURL.pathComponents.dropFirst(rootDepth).joined(separator: "/")
+            return (url: url, relative: relative, revision: try TrackFile.revision(at: url))
+        }
+        let revisions = Dictionary(files.map { ($0.relative, $0.revision) }, uniquingKeysWith: { first, _ in first })
+        let cached = try await cachedSnapshots(revisions)
+        for (url, relative, revision) in files {
+            try Task.checkCancellation()
+            if let item = cached[relative], item.providerRevision == revision {
+                items.append(item)
+                continue
+            }
             let snapshot: TrackSnapshot
-            var payload = Data("{}".utf8)
+            let loudness: TrackLoudness?
             let extensionName = url.pathExtension.lowercased()
             let name = url.deletingPathExtension().lastPathComponent
             let opus = extensionName == "opus" ? try? await Self.inspectFile(url, root: root) : nil
@@ -38,13 +52,11 @@ actor LocalSource: MusicSourceProvider {
                 let tags = full.tags
                 snapshot = TrackSnapshot(title: tags.title ?? name, artists: full.artists, album: tags.album,
                                          duration: opus?.duration ?? full.duration)
-                if let loudness = opus?.loudness ?? tags.replayGain?.profile {
-                    payload = try JSONEncoder().encode(LocalMetadata(loudness: loudness))
-                }
+                loudness = opus?.loudness ?? tags.replayGain?.profile
             } else if let opus {
                 let fallback = TrackSnapshot(title: name, artists: [], duration: opus.duration)
                 snapshot = opus.metadata?.overlay(fallback) ?? fallback
-                if let loudness = opus.loudness { payload = try JSONEncoder().encode(LocalMetadata(loudness: loudness)) }
+                loudness = opus.loudness
             } else {
                 let asset = AVURLAsset(url: url)
                 let tags = (try? await asset.load(.commonMetadata)) ?? []
@@ -54,10 +66,13 @@ actor LocalSource: MusicSourceProvider {
                 let duration = try? await asset.load(.duration).seconds
                 snapshot = TrackSnapshot(title: title, artists: artist.map { [$0] } ?? [], album: album,
                                          duration: duration.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil })
+                loudness = nil
             }
             try Task.checkCancellation()
+            guard try TrackFile.revision(at: url) == revision else { throw LibraryError.invalidPage }
+            let payload = try JSONEncoder().encode(LocalMetadata(fileRevision: revision, loudness: loudness))
             items.append(SourceTrackSnapshot(reference: SourceItemRef(sourceID: source.id, namespace: "file", remoteID: relative),
-                                             display: snapshot, providerRevision: nil, metadataJSON: payload))
+                                             display: snapshot, providerRevision: revision, metadataJSON: payload))
         }
         let more = end < paths.count
         if !more { paths = [] }
@@ -120,7 +135,8 @@ actor LocalSource: MusicSourceProvider {
     }
 
     private struct LocalMetadata: Encodable {
-        let loudness: TrackLoudness
+        let fileRevision: String
+        let loudness: TrackLoudness?
     }
 
     private static func inspectFile(_ url: URL, root: URL) async throws -> FileDecoder.Format {
@@ -145,7 +161,8 @@ enum AudioTypes {
 actor PlaybackResources {
     struct SequentialMP3: Sendable {
         let duration: TimeInterval
-        let open: @Sendable (TimeInterval) throws -> Session
+        var originalFallback: URLRequest? = nil
+        let open: @Sendable (TimeInterval) async throws -> Session
 
         struct Session: Sendable {
             let transport: URLSession

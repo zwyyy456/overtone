@@ -1,6 +1,7 @@
 import AudioToolbox
 import AVFoundation
 import Foundation
+import OvertoneCore
 
 private final class CallbackSource {
     let bytes: any BlockingByteSource
@@ -20,7 +21,10 @@ final class FileDecoder: @unchecked Sendable {
         let sampleRate: Double
         let channels: AVAudioChannelCount
         let duration: TimeInterval
+        let sourceSampleRate: Double
+        var sourceBitDepth: UInt32? = nil
         var codec: String? = nil
+        var hasGaplessTiming = false
         var metadata: ProbedTags? = nil
         var loudness: TrackLoudness? = nil
     }
@@ -94,8 +98,33 @@ final class FileDecoder: @unchecked Sendable {
                 try self.check(ExtAudioFileSeek(decoder, frame))
             }
             let metadata = (self.source.bytes as? LocalBytes).flatMap { CompleteFileTags.read($0.url)?.tags }
+            let codec: String?
+            let timingKnown: Bool
+            var bitDepth = input.mBitsPerChannel
+            switch input.mFormatID {
+            case kAudioFormatLinearPCM: (codec, timingKnown) = ("PCM", true)
+            case kAudioFormatFLAC: (codec, timingKnown) = ("FLAC", true)
+            case kAudioFormatAppleLossless:
+                (codec, timingKnown) = ("ALAC", true)
+                switch input.mFormatFlags {
+                case kAppleLosslessFormatFlag_16BitSourceData: bitDepth = 16
+                case kAppleLosslessFormatFlag_20BitSourceData: bitDepth = 20
+                case kAppleLosslessFormatFlag_24BitSourceData: bitDepth = 24
+                case kAppleLosslessFormatFlag_32BitSourceData: bitDepth = 32
+                default: break
+                }
+            case kAudioFormatMPEGLayer3, kAudioFormatMPEG4AAC, kAudioFormatMPEG4AAC_HE, kAudioFormatMPEG4AAC_HE_V2:
+                codec = input.mFormatID == kAudioFormatMPEGLayer3 ? "MP3" : "AAC"
+                var table = AudioFilePacketTableInfo()
+                var tableSize = UInt32(MemoryLayout<AudioFilePacketTableInfo>.size)
+                timingKnown = AudioFileGetProperty(file, kAudioFilePropertyPacketTableInfo, &tableSize, &table) == noErr
+                    && table.mNumberValidFrames > 0
+                try self.check(noErr)
+            default: (codec, timingKnown) = (nil, false)
+            }
             return Format(sampleRate: sampleRate, channels: input.mChannelsPerFrame, duration: duration,
-                          codec: input.mFormatID == kAudioFormatFLAC ? "FLAC" : nil, metadata: metadata,
+                          sourceSampleRate: input.mSampleRate, sourceBitDepth: bitDepth > 0 ? bitDepth : nil,
+                          codec: codec, hasGaplessTiming: timingKnown, metadata: metadata,
                           loudness: metadata?.replayGain?.profile)
         }
         try Task.checkCancellation()

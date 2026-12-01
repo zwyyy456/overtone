@@ -1,9 +1,12 @@
 import Foundation
+import OvertoneCore
 
 actor PlexSource: MusicSourceProvider {
     let source: Source
     let resources: PlaybackResources
     private let session = HTTPPolicy.session()
+    private var verifiedIdentity = false
+    private var supportsMP3 = false
 
     init(source: Source, resources: PlaybackResources) {
         self.source = source
@@ -14,7 +17,8 @@ actor PlexSource: MusicSourceProvider {
 
     func capabilities(sourceID: UUID) async throws -> ProviderCapabilities {
         _ = try credential()
-        return []
+        try await verifyServer()
+        return supportsMP3 ? [.randomAccessBytes, .originalDownload, .sequentialTranscode] : [.randomAccessBytes, .originalDownload]
     }
 
     func scanScopes() async throws -> [String] {
@@ -59,10 +63,12 @@ actor PlexSource: MusicSourceProvider {
             else { throw LibraryError.invalidPage }
             let display = TrackSnapshot(title: title, artists: item.grandparentTitle.map { [$0] } ?? [],
                 album: item.parentTitle, duration: item.duration.map { Double($0) / 1_000 })
+            let part = item.media?.first?.parts.first
+            let revision = Self.mediaRevision(partKey: part?.key, size: part?.size, updatedAt: item.updatedAt)
             return SourceTrackSnapshot(reference: SourceItemRef(sourceID: source.id, namespace: "ratingKey",
-                remoteID: key), display: display, providerRevision: nil,
-                metadataJSON: try JSONEncoder().encode(Statistics(viewCount: item.viewCount, userRating: item.userRating,
-                                                                  updatedAt: item.updatedAt)))
+                remoteID: key), display: display, providerRevision: revision,
+                metadataJSON: try JSONEncoder().encode(TrackMetadata(viewCount: item.viewCount, userRating: item.userRating,
+                    updatedAt: item.updatedAt, plexRevision: revision, albumKey: item.parentRatingKey, artistKey: item.grandparentRatingKey)))
         }
         let more = nextOffset < total
         return ScanPage(items: items, explicitDeletions: [], nextCursor: more ? Data(String(nextOffset).utf8) : nil,
@@ -74,10 +80,30 @@ actor PlexSource: MusicSourceProvider {
         else { throw PlaybackFailure.unsupportedRepresentation }
         let credential = try credential()
         let container = try await fetch("/library/metadata/\(reference.remoteID)", credential: credential)
-        guard let part = container.metadata?.first?.media?.first?.parts.first,
+        guard let item = container.metadata?.first, let part = item.media?.first?.parts.first,
               part.key.hasPrefix("/library/parts/") else { throw PlaybackFailure.unavailable(reference: reference) }
-        let request = try request(part.key, credential: credential)
+        let query = purpose == .explicitOfflineDownload ? [URLQueryItem(name: "download", value: "1")] : []
+        let request = try request(part.key, query: query, credential: credential)
+        if purpose == .playback, source.prefersPlexMP3, supportsMP3,
+           let duration = item.duration, duration > 0 {
+            let base = try self.request("/music/:/transcode/universal/", credential: credential)
+            let transcode = PlexMP3(baseRequest: base, trackPath: "/library/metadata/\(reference.remoteID)")
+            return await resources.register(.sequentialMP3(.init(duration: Double(duration) / 1_000, originalFallback: request) {
+                try await transcode.open(at: $0)
+            }), reference: reference)
+        }
         return await resources.register(.remote(request), reference: reference)
+    }
+
+    static func mediaRevision(partKey: String?, size: Int64?, updatedAt: Int64?) -> String? {
+        if let partKey, let components = URLComponents(string: partKey), components.scheme == nil, components.host == nil {
+            let parts = components.path.split(separator: "/")
+            if parts.count >= 4, parts[0] == "library", parts[1] == "parts", let id = Int64(parts[2]) {
+                if parts.count == 5, let stamp = Int64(parts[3]) { return "part:\(id):\(stamp)" }
+                return "part:\(id):size:\(size.map(String.init) ?? ""):updated:\(updatedAt.map(String.init) ?? "")"
+            }
+        }
+        return updatedAt.map { "updated:\($0)" }
     }
 
     func waveform(for reference: SourceItemRef) async throws -> TrackWaveform? {
@@ -89,7 +115,9 @@ actor PlexSource: MusicSourceProvider {
         let request = try request("/library/streams/\(id)/levels",
             query: [URLQueryItem(name: "subsample", value: String(TrackWaveform.binCount))], credential: credential)
         let (bytes, response) = try await session.bytes(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { bytes.task.cancel(); return nil }
+        let status = (response as? HTTPURLResponse)?.statusCode
+        if status == 404 { bytes.task.cancel(); return nil }
+        guard status == 200 else { bytes.task.cancel(); throw LibraryError.invalidResponse }
         let body = try await HTTPPolicy.collect(bytes, limit: 512 * 1_024)
         let levels = try JSONDecoder().decode(Levels.self, from: body).container.level.map(\.value)
         guard !levels.isEmpty else { return nil }
@@ -137,8 +165,21 @@ actor PlexSource: MusicSourceProvider {
     }
 
     private func fetch(_ path: String, query: [URLQueryItem] = [], credential: Credential) async throws -> Container {
+        guard let endpoint = source.endpoint else { throw LibraryError.invalidEndpoint }
+        try await verifyServer()
+        try Task.checkCancellation()
         let request = try request(path, query: query, credential: credential)
-        return try await PlexAPI.json(Response.self, request, session: session).mediaContainer
+        return try await PlexAPI.json(Response.self, request, session: session, expectedOrigin: endpoint).mediaContainer
+    }
+
+    private func verifyServer() async throws {
+        guard !verifiedIdentity else { return }
+        guard let endpoint = source.endpoint else { throw LibraryError.invalidEndpoint }
+        let version = try await PlexAPI.verifyIdentity(at: endpoint, sourceID: source.id, session: session)
+        if let version = version?.split(separator: "-").first {
+            supportsMP3 = String(version).compare("1.43.3.10896", options: .numeric) != .orderedAscending
+        }
+        verifiedIdentity = true
     }
 
     private func request(_ path: String, query: [URLQueryItem] = [], credential: Credential) throws -> URLRequest {
@@ -172,10 +213,13 @@ actor PlexSource: MusicSourceProvider {
         let type: String
     }
 
-    private struct Statistics: Encodable {
+    private struct TrackMetadata: Encodable {
         let viewCount: Int?
         let userRating: Double?
         let updatedAt: Int64?
+        let plexRevision: String?
+        let albumKey: String?
+        let artistKey: String?
     }
 
     private struct Item: Decodable {
@@ -197,12 +241,15 @@ actor PlexSource: MusicSourceProvider {
                     }
                 }
                 let key: String
+                let size: Int64?
                 let streams: [Stream]?
-                enum CodingKeys: String, CodingKey { case key, streams = "Stream" }
+                enum CodingKeys: String, CodingKey { case key, size, streams = "Stream" }
 
                 init(from decoder: any Decoder) throws {
                     let values = try decoder.container(keyedBy: CodingKeys.self)
                     key = try values.decode(String.self, forKey: .key)
+                    size = (try? values.decode(Int64.self, forKey: .size))
+                        ?? (try? values.decode(String.self, forKey: .size)).flatMap(Int64.init)
                     streams = try? values.decode([Stream].self, forKey: .streams)
                 }
             }
@@ -214,6 +261,8 @@ actor PlexSource: MusicSourceProvider {
         let type: String
         let grandparentTitle: String?
         let parentTitle: String?
+        let grandparentRatingKey: String?
+        let parentRatingKey: String?
         let duration: Int?
         let viewCount: Int?
         let userRating: Double?
@@ -223,6 +272,7 @@ actor PlexSource: MusicSourceProvider {
         let media: [Medium]?
         enum CodingKeys: String, CodingKey {
             case ratingKey, title, type, grandparentTitle, parentTitle, duration, viewCount, userRating, updatedAt, thumb, parentThumb
+            case grandparentRatingKey, parentRatingKey
             case media = "Media"
         }
     }
@@ -257,7 +307,7 @@ enum PlexAPI {
         let accessToken: String?
         let connections: [Connection]
         var id: String { clientIdentifier }
-        var sourceID: UUID { UUID(uuidString: id) ?? SourceItemRef.stableUUID(Data("plex:\(id)".utf8)) }
+        var sourceID: UUID { PlexAPI.sourceID(for: id) }
     }
 
     static let clientID: String = {
@@ -303,30 +353,77 @@ enum PlexAPI {
         throw LibraryError.credentials
     }
 
-    static func endpoint(for server: Server, token: String) async throws -> URL {
-        let session = HTTPPolicy.session()
+    static func endpoint(for server: Server, token: String, session: URLSession = HTTPPolicy.session()) async throws -> URL {
         defer { session.invalidateAndCancel() }
         let connections = server.connections.filter { HTTPPolicy.isHTTP($0.uri) && $0.relay != true }
             .sorted { rank($0) > rank($1) }
         for candidate in connections {
             try Task.checkCancellation()
+            do {
+                try await verifyIdentity(at: candidate.uri, sourceID: server.sourceID, session: session)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try Task.checkCancellation()
+                continue
+            }
+            try Task.checkCancellation()
             var request = URLRequest(url: candidate.uri.appending(path: "library/sections"))
             request.timeoutInterval = 4
             headers(&request, token: token)
             if let (_, response) = try? await session.data(for: request),
-               (response as? HTTPURLResponse)?.statusCode == 200 { return candidate.uri }
+               let http = response as? HTTPURLResponse, http.statusCode == 200,
+               let finalURL = http.url, HTTPPolicy.sameOrigin(candidate.uri, finalURL) { return candidate.uri }
         }
+        try Task.checkCancellation()
         throw LibraryError.invalidResponse
+    }
+
+    @discardableResult
+    static func verifyIdentity(at endpoint: URL, sourceID: UUID, session: URLSession) async throws -> String? {
+        struct Identity: Decodable {
+            struct Container: Decodable {
+                let machineIdentifier: String
+                let version: String?
+            }
+            let mediaContainer: Container
+            enum CodingKeys: String, CodingKey { case mediaContainer = "MediaContainer" }
+        }
+        guard HTTPPolicy.isHTTP(endpoint), let url = URL(string: "/identity", relativeTo: endpoint)?.absoluteURL else {
+            throw LibraryError.invalidEndpoint
+        }
+        var request = URLRequest(url: url, timeoutInterval: 4)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let (bytes, response) = try await session.bytes(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              let finalURL = http.url, HTTPPolicy.sameOrigin(endpoint, finalURL) else {
+            bytes.task.cancel()
+            throw LibraryError.invalidResponse
+        }
+        let data = try await HTTPPolicy.collect(bytes, limit: 64 * 1_024)
+        let identity = try JSONDecoder().decode(Identity.self, from: data).mediaContainer
+        guard Self.sourceID(for: identity.machineIdentifier) == sourceID else { throw LibraryError.wrongPlexServer }
+        return identity.version
+    }
+
+    private static func sourceID(for identifier: String) -> UUID {
+        UUID(uuidString: identifier) ?? SourceItemRef.stableUUID(Data("plex:\(identifier)".utf8))
     }
 
     private static func rank(_ connection: Server.Connection) -> Int {
         (connection.uri.scheme == "https" ? 2 : 0) + (connection.local ? 1 : 0)
     }
 
-    static func json<Value: Decodable>(_ type: Value.Type, _ request: URLRequest, session: URLSession) async throws -> Value {
+    static func json<Value: Decodable>(_ type: Value.Type, _ request: URLRequest, session: URLSession,
+                                       expectedOrigin: URL? = nil) async throws -> Value {
         let (body, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode)
         else { throw LibraryError.invalidResponse }
+        if let expectedOrigin {
+            guard let responseURL = http.url, HTTPPolicy.sameOrigin(expectedOrigin, responseURL) else {
+                throw LibraryError.invalidResponse
+            }
+        }
         return try JSONDecoder().decode(type, from: body)
     }
 }

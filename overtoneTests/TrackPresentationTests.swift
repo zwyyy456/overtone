@@ -4,6 +4,7 @@ import Foundation
 import ImageIO
 import Testing
 import UniformTypeIdentifiers
+import OvertoneCore
 @testable import overtone
 
 struct TrackPresentationTests {
@@ -78,6 +79,10 @@ struct TrackPresentationTests {
         #expect(saved.hash == repeated.hash)
         #expect(saved.tint?.red == 1)
         #expect(saved.tint?.green == 0)
+        try FileManager.default.removeItem(at: folder.appending(component: saved.thumbnailName(at: 320)))
+        let rebuilt = try #require(try await artworkStore.store(png as Data, pixels: 320))
+        #expect(rebuilt.hash == saved.hash)
+        #expect(rebuilt.tint?.red == saved.tint?.red)
         for pixels in [160, 320] {
             let url = folder.appending(component: saved.thumbnailName(at: pixels))
             let source = try #require(CGImageSourceCreateWithURL(url as CFURL, nil))

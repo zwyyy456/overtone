@@ -2,9 +2,99 @@ import CloudKit
 import Foundation
 import GRDB
 import Testing
+import OvertoneCore
 @testable import overtone
 
 struct CloudLibraryTests {
+    @Test func catalogFavoritesKeepTheirSnapshotAndPreferencesWithoutALibraryIndex() async throws {
+        let pair = try TestLibraries()
+        defer { pair.remove() }
+        let source = Source(id: UUID(), kind: .appleMusic, name: "Apple Music")
+        let catalog = LibraryTrack(id: UUID(),
+            reference: SourceItemRef(sourceID: source.id, namespace: "catalog", remoteID: "123"),
+            display: TrackSnapshot(title: "晴天", artists: ["周杰倫"], album: "葉惠美"),
+            source: source.name, kind: source.kind, available: true, favorite: false)
+        try await pair.a.save(source)
+        let librarySong = SourceTrackSnapshot(reference: SourceItemRef(sourceID: source.id, namespace: "library", remoteID: "123"),
+            display: TrackSnapshot(title: "Library Song", artists: []), providerRevision: nil, metadataJSON: Data("{}".utf8))
+        try await pair.a.scan(source, provider: FixtureProvider(item: librarySong))
+        let indexed = try #require(try await pair.a.tracks().first)
+        try await pair.a.favorite(indexed, value: true)
+        try await pair.a.rate(indexed, 2)
+        try await pair.a.favorite(catalog, value: true)
+        try await pair.a.rate(catalog, 4)
+        try await pair.a.createPlaylist("Shared")
+        let playlist = try #require(try await pair.a.playlists().first)
+        try await pair.a.add(catalog, to: playlist.id)
+
+        let annotated = try #require(try await pair.a.applyingCatalogPreferences(to: [catalog], sourceID: source.id).first)
+        #expect(annotated.favorite)
+        #expect(annotated.rating == 4)
+        #expect(try await pair.a.tracks(LibraryQuery(scope: .favorites, search: "Library")).map(\.reference) == [librarySong.reference])
+        #expect(try await pair.a.tracks(LibraryQuery(scope: .favorites, search: "晴天")).map(\.reference) == [catalog.reference])
+
+        for upload in try await pair.a.cloudPrepare(pair.a.cloudPendingKeys()) {
+            try await pair.b.cloudReceive(upload.record, systemFields: nil)
+        }
+        let saved = try #require(try await pair.b.tracks(LibraryQuery(scope: .favorites, search: "周杰倫")).first)
+        #expect(saved.reference == catalog.reference)
+        #expect(saved.display == catalog.display)
+        #expect(saved.rating == 4)
+        #expect(!saved.available)
+
+        try await pair.b.save(source)
+        #expect(try await pair.b.tracks(LibraryQuery(scope: .favorites, search: "晴天")).first?.available == true)
+        #expect(try await pair.b.playlistTracks(playlist.id).first?.reference == catalog.reference)
+        #expect(try await pair.b.playlistTracks(playlist.id).first?.available == true)
+        try await pair.b.favorite(saved, value: false)
+        #expect(try await pair.b.tracks(LibraryQuery(scope: .favorites, search: "晴天")).isEmpty)
+    }
+
+    @Test func remoteSourceDeletionCancelsALateScanPageAndRetiresItsOfflineCopy() async throws {
+        let pair = try TestLibraries()
+        defer { pair.remove() }
+        let source = Source(id: UUID(), kind: .webDAV, name: "Fixture")
+        try await pair.a.save(source)
+        let track = try await indexed(source, in: pair.b)
+        try await pair.b.createPlaylist("Shared")
+        let playlist = try #require(try await pair.b.playlists().first)
+        try await pair.b.add(track, to: playlist.id)
+
+        let offline = pair.folder.appending(component: "Offline")
+        try FileManager.default.createDirectory(at: offline, withIntermediateDirectories: true)
+        let working = offline.appending(component: "fixture.partial")
+        let file = offline.appending(component: "fixture")
+        try Data([1]).write(to: working)
+        let origin = try await pair.b.downloadOrigin(for: track.reference)
+        try #require(try await pair.b.stageDownload(for: track.reference, working: working, destination: file,
+                                                    length: 1, etag: "\"fixture\"", observed: origin))
+        try FileManager.default.moveItem(at: working, to: file)
+        _ = try await pair.b.finishDownload(file)
+
+        try await pair.a.removeSource(source.id)
+        let upload = try #require(try await pair.a.cloudPrepare([CloudKey(.source, source.id)]).first)
+        let latePage = SourceTrackSnapshot(reference: track.reference, display: TrackSnapshot(title: "Late Title", artists: []),
+                                           providerRevision: nil, metadataJSON: Data("{}".utf8))
+        await #expect(throws: CancellationError.self) {
+            try await pair.b.scan(source, provider: FixtureProvider(item: latePage, beforePage: { [library = pair.b] in
+                try await library.cloudReceive(upload.record, systemFields: nil)
+            }))
+        }
+        try await pair.b.pool.read { db in
+            let scanState = try String.fetchOne(db, sql: "SELECT state FROM scan_run ORDER BY id DESC LIMIT 1")
+            let title = try String.fetchOne(db, sql: "SELECT effective_title FROM source_track")
+            #expect(scanState == "cancelled")
+            #expect(title == track.display.title)
+        }
+        #expect(try await pair.b.cachedFile(for: track.reference, in: offline) == nil)
+        #expect(try await pair.b.removeDeletedSourceDownloads() == [file.lastPathComponent])
+        #expect(try await pair.b.removeDeletedSourceDownloads().isEmpty)
+        let retained = try #require(try await pair.b.playlistTracks(playlist.id).first)
+        #expect(retained.reference == track.reference)
+        #expect(retained.display == track.display)
+        #expect(!retained.available)
+    }
+
     @Test func itemArrivingFirstRetainsItsSnapshotAndReusesTheSourceID() async throws {
         let pair = try TestLibraries()
         defer { pair.remove() }
@@ -88,6 +178,44 @@ struct CloudLibraryTests {
         let serialized = Data([0, 1, 2])
         try await reopened.saveCloudSerialization(serialized)
         #expect(try await pair.reopenFirst().cloudSerialization() == serialized)
+    }
+
+    @Test func mergingDuringASaveKeepsTheNewPayloadAndServerChangeTag() async throws {
+        let pair = try TestLibraries()
+        defer { pair.remove() }
+        let source = Source(id: UUID(), kind: .local, name: "Fixture")
+        let trackA = try await indexed(source, in: pair.a)
+        let trackB = try await indexed(source, in: pair.b)
+        try await pair.a.setText(trackA, field: .title, change: .set("A title"))
+        try await pair.b.setText(trackB, field: .artist, change: .set("B artist"))
+        let outgoing = try await pair.a.cloudPrepare(pair.a.cloudPendingKeys())
+        let sent = try #require(outgoing.first { $0.record.key.kind == .asset })
+        let key = sent.record.key
+        let server = try #require(try await pair.b.cloudPrepare([key]).first)
+
+        try await pair.a.cloudReceive(server.record, systemFields: Data([2]), modifiedAt: 20)
+        try await pair.a.cloudAcknowledge(key, revision: sent.revision, systemFields: Data([1]), modifiedAt: 10)
+        let retry = try #require(try await pair.a.cloudPrepare([key]).first)
+        #expect(retry.revision > sent.revision)
+        #expect(retry.systemFields == Data([2]))
+        #expect(try await pair.a.tracks().first?.display.title == "A title")
+        #expect(try await pair.a.tracks().first?.display.artists == ["B artist"])
+
+        try await pair.a.cloudReceive(server.record, systemFields: Data([2]), modifiedAt: 20)
+        #expect(try await pair.a.cloudPrepare([key]).first?.revision == retry.revision)
+        try await pair.a.cloudAcknowledge(key, revision: retry.revision, systemFields: Data([3]), modifiedAt: 30)
+        try await pair.a.cloudReceive(server.record, systemFields: Data([2]), modifiedAt: 20)
+        #expect(try await pair.a.cloudPrepare([key]).isEmpty)
+
+        try await pair.a.cloudReceive(server.record, systemFields: Data([4]), modifiedAt: 40)
+        let reasserted = try #require(try await pair.a.cloudPrepare([key]).first)
+        #expect(reasserted.revision > retry.revision)
+        #expect(reasserted.systemFields == Data([4]))
+        #expect(reasserted.record == retry.record)
+
+        try await pair.b.cloudReceive(retry.record, systemFields: Data([3]), modifiedAt: 30)
+        #expect(try await pair.b.tracks().first?.display.title == "A title")
+        #expect(try await pair.b.tracks().first?.display.artists == ["B artist"])
     }
 
     @Test func playlistMovesAndTombstonesWinAgainstOlderMoves() async throws {
@@ -221,9 +349,11 @@ private final class TestLibraries {
 
 private struct FixtureProvider: MusicSourceProvider {
     let item: SourceTrackSnapshot
+    var beforePage: @Sendable () async throws -> Void = {}
     func capabilities(sourceID: UUID) async throws -> ProviderCapabilities { [.authoritativeFullScan] }
     func scanPage(_ request: ScanRequest) async throws -> ScanPage {
-        ScanPage(items: [item], explicitDeletions: [], nextCursor: nil, completion: .completeFullScope)
+        try await beforePage()
+        return ScanPage(items: [item], explicitDeletions: [], nextCursor: nil, completion: .completeFullScope)
     }
     func resolve(_ reference: SourceItemRef, purpose: ResolvePurpose) async throws -> PlaybackPlan {
         throw PlaybackFailure.unavailable(reference: reference)

@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
     <key>NSAppleMusicUsageDescription</key>
-    <string>Connect your Apple Music library and play songs in Overtone.</string>
+    <string>Show and play songs from your Apple Music library and add songs when you choose to.</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Connect to WebDAV folders and Plex servers on your local network.</string>
     <key>NSAppTransportSecurity</key>

@@ -1,4 +1,5 @@
 import Foundation
+import OvertoneCore
 @preconcurrency import MusicKit
 
 actor AppleMusicSource: MusicSourceProvider {
@@ -64,9 +65,73 @@ actor AppleMusicSource: MusicSourceProvider {
         var request = MusicCatalogSearchRequest(term: term, types: [Song.self])
         request.limit = 25
         return try await request.response().songs.map {
-            LibraryTrack(id: UUID(), reference: SourceItemRef(sourceID: source.id, namespace: "catalog", remoteID: $0.id.rawValue),
-                         display: snapshot($0), source: source.name, kind: source.kind, available: true, favorite: false)
+            let reference = SourceItemRef(sourceID: source.id, namespace: "catalog", remoteID: $0.id.rawValue)
+            let id = SourceItemRef.stableUUID(Data("\(source.id):catalog:\(reference.remoteID)".utf8))
+            return LibraryTrack(id: id, reference: reference, display: snapshot($0), source: source.name,
+                                kind: source.kind, available: true, favorite: false)
         }
+    }
+
+    static func addToLibrary(_ reference: SourceItemRef) async throws -> SourceTrackSnapshot {
+        try authorized()
+        let country = try await MusicDataRequest.currentCountryCode
+        let catalog = URL(string: "https://api.music.apple.com/v1/catalog")!
+        let songURL = catalog.appending(component: country).appending(component: "songs").appending(component: reference.remoteID)
+        var lookup = URLComponents(url: songURL, resolvingAgainstBaseURL: false)!
+        lookup.queryItems = [URLQueryItem(name: "include", value: "library")]
+        let readback = MusicDataRequest(urlRequest: URLRequest(url: lookup.url!))
+
+        // Resolve existing membership before sending a write, including when retrying an earlier add.
+        if let track = try await libraryTrack(readback, sourceID: reference.sourceID) { return track }
+
+        var endpoint = URLComponents(string: "https://api.music.apple.com/v1/me/library")!
+        endpoint.queryItems = [URLQueryItem(name: "ids[songs]", value: reference.remoteID)]
+        var request = URLRequest(url: endpoint.url!)
+        request.httpMethod = "POST"
+        try Task.checkCancellation()
+        _ = try await MusicDataRequest(urlRequest: request).response()
+
+        // An accepted write may take time to appear through the library relationship.
+        for delay in [0, 1, 2, 4, 8] {
+            try await Task.sleep(for: .seconds(delay))
+            if let track = try await libraryTrack(readback, sourceID: reference.sourceID) { return track }
+        }
+        throw LibraryError.musicLibraryPending
+    }
+
+    private struct CatalogLibraryResponse: Decodable {
+        struct CatalogSong: Decodable {
+            struct Relationships: Decodable {
+                struct Library: Decodable {
+                    let data: [LibrarySong]
+                }
+                let library: Library?
+            }
+            let relationships: Relationships?
+        }
+
+        struct LibrarySong: Decodable {
+            struct Attributes: Decodable {
+                let name: String
+                let artistName: String
+                let albumName: String?
+                let durationInMillis: Int?
+            }
+            let id: String
+            let attributes: Attributes
+        }
+        let data: [CatalogSong]
+    }
+
+    private static func libraryTrack(_ request: MusicDataRequest, sourceID: UUID) async throws -> SourceTrackSnapshot? {
+        let response = try await request.response()
+        let result = try JSONDecoder().decode(CatalogLibraryResponse.self, from: response.data)
+        guard let song = result.data.first?.relationships?.library?.data.first else { return nil }
+        let display = TrackSnapshot(title: song.attributes.name, artists: [song.attributes.artistName],
+                                    album: song.attributes.albumName,
+                                    duration: song.attributes.durationInMillis.map { Double($0) / 1_000 })
+        return SourceTrackSnapshot(reference: .init(sourceID: sourceID, namespace: "library", remoteID: song.id),
+                                   display: display, providerRevision: nil, metadataJSON: Data("{}".utf8))
     }
 
     private static func snapshot(_ song: Song) -> TrackSnapshot {
@@ -81,11 +146,11 @@ actor AppleMusicSource: MusicSourceProvider {
 @MainActor
 final class MusicPlayback {
     private let player = ApplicationMusicPlayer.shared
-    private var entries: [String: QueueEntry] = [:]
+    private var entries: [QueueEntry] = []
 
     var current: QueueEntry? {
-        guard let id = player.queue.currentEntry?.id else { return nil }
-        return entries[id]
+        guard let index = currentIndex(in: player.queue) else { return nil }
+        return entries[index]
     }
 
     var hasUnmappedEntry: Bool { player.queue.currentEntry != nil && current == nil }
@@ -93,43 +158,46 @@ final class MusicPlayback {
     var status: MusicPlayer.PlaybackStatus { player.state.playbackStatus }
 
     var window: (tail: QueueEntry, remaining: Int)? {
-        let queue = player.queue
-        guard let currentID = queue.currentEntry?.id,
-              let index = queue.entries.firstIndex(where: { $0.id == currentID }),
-              let tailID = queue.entries.last?.id, let tail = entries[tailID] else { return nil }
-        return (tail, queue.entries.distance(from: index, to: queue.entries.endIndex) - 1)
+        guard let index = currentIndex(in: player.queue), let tail = entries.last else { return nil }
+        return (tail, entries.count - index - 1)
     }
 
     func append(_ songs: [(Song, QueueEntry)], after tail: UUID) {
         let queue = player.queue
+        guard entries.last?.id == tail, let index = currentIndex(in: queue) else { return }
         var items = queue.entries
-        guard window?.tail.id == tail, let currentID = queue.currentEntry?.id,
-              let index = items.firstIndex(where: { $0.id == currentID }) else { return }
-        let history = items.distance(from: items.startIndex, to: index)
-        if history > 1 {
-            for item in items.prefix(history - 1) { entries.removeValue(forKey: item.id) }
-            items.removeFirst(history - 1)
-        }
-        for (song, entry) in songs {
-            let item = MusicPlayer.Queue.Entry(song)
-            entries[item.id] = entry
-            items.append(item)
-        }
+        let trimmed = max(0, index - 1)
+        items.removeFirst(trimmed)
+        entries.removeFirst(trimmed)
+        items.append(contentsOf: songs.map { MusicPlayer.Queue.Entry($0.0) })
+        entries.append(contentsOf: songs.map(\.1))
         queue.entries = items
+    }
+
+    private func currentIndex(in queue: ApplicationMusicPlayer.Queue) -> Int? {
+        guard let id = queue.currentEntry?.id else { return nil }
+        return Self.currentIndex(id: id, in: queue.entries.map(\.id), expectedCount: entries.count)
+    }
+
+    // MusicKit can replace submitted IDs during preparation. Find the active
+    // occurrence in the live queue and use its position in the submitted order.
+    static func currentIndex(id: String, in liveIDs: [String], expectedCount: Int) -> Int? {
+        guard liveIDs.count == expectedCount else { return nil }
+        return liveIDs.firstIndex(of: id)
     }
 
     func prepare(_ songs: [(Song, QueueEntry)], position: TimeInterval) async throws {
         let items = songs.map { MusicPlayer.Queue.Entry($0.0) }
-        entries = Dictionary(uniqueKeysWithValues: zip(items, songs).map { ($0.id, $1.1) })
         player.state.repeatMode = MusicPlayer.RepeatMode.none
         player.state.shuffleMode = MusicPlayer.ShuffleMode.off
         player.queue = ApplicationMusicPlayer.Queue(items)
         try await player.prepareToPlay()
         try Task.checkCancellation()
+        entries = songs.map(\.1)
         if position > 0 { player.playbackTime = position }
     }
 
     func play() async throws { try await player.play() }
     func pause() { player.pause() }
-    func stop() { player.stop(); entries = [:] }
+    func stop() { player.stop(); entries = [] }
 }

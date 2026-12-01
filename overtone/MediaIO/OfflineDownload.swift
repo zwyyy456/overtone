@@ -1,19 +1,28 @@
 import Foundation
+import OvertoneCore
 
 enum OfflineDownload {
-    static func run(_ request: URLRequest, reference: SourceItemRef, library: Library, folder: URL,
-                    session: URLSession = HTTPPolicy.session()) async throws {
+    static func run(reference: SourceItemRef, bindingRevision: Int64, library: Library, folder: URL,
+                    session: URLSession = HTTPPolicy.session(),
+                    resolve: @MainActor @Sendable () async throws -> URLRequest) async throws {
         defer { session.invalidateAndCancel() }
         do {
-            try await download(request, reference: reference, library: library, folder: folder, session: session)
+            try await download(reference: reference, bindingRevision: bindingRevision, library: library,
+                               folder: folder, session: session, resolve: resolve)
         } catch PlaybackFailure.contentChanged {
             try Task.checkCancellation()
-            try await download(request, reference: reference, library: library, folder: folder, session: session)
+            try await download(reference: reference, bindingRevision: bindingRevision, library: library,
+                               folder: folder, session: session, resolve: resolve)
         }
     }
 
-    private static func download(_ request: URLRequest, reference: SourceItemRef, library: Library, folder: URL,
-                                 session: URLSession) async throws {
+    private static func download(reference: SourceItemRef, bindingRevision: Int64, library: Library, folder: URL, session: URLSession,
+                                 resolve: @MainActor @Sendable () async throws -> URLRequest) async throws {
+        let observed = try await library.downloadOrigin(for: reference)
+        guard observed.bindingRevision == bindingRevision else { throw CancellationError() }
+        try Task.checkCancellation()
+        let request = try await resolve()
+        try Task.checkCancellation()
         let manager = FileManager.default
         try manager.createDirectory(at: folder, withIntermediateDirectories: true)
         let name = UUID().uuidString
@@ -21,8 +30,10 @@ enum OfflineDownload {
         let complete = folder.appending(component: name)
         guard manager.createFile(atPath: working.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
         var committed = false
+        var attemptedStage = false
         defer {
             if !committed {
+                if attemptedStage { try? library.discardStagedDownload(complete) }
                 try? manager.removeItem(at: working)
                 try? manager.removeItem(at: complete)
             }
@@ -35,10 +46,14 @@ enum OfflineDownload {
         let file = try FileHandle(forWritingTo: working)
         try await write(file, first: first, block: block, etag: etag, request: request, session: session)
         try Task.checkCancellation()
+        attemptedStage = true
+        guard try await library.stageDownload(for: reference, working: working, destination: complete,
+                                               length: first.total, etag: etag, observed: observed) else { return }
+        try Task.checkCancellation()
         try manager.moveItem(at: working, to: complete)
-        let replaced = try await library.recordDownload(for: reference, path: name, length: first.total, etag: etag)
+        let replaced = try await library.finishDownload(complete)
         committed = true
-        if let replaced { try? manager.removeItem(at: folder.appending(component: replaced)) }
+        for path in replaced { try? manager.removeItem(at: folder.appending(component: path)) }
     }
 
     private static func write(_ file: FileHandle, first: RangeResponse, block: Int64, etag: String,

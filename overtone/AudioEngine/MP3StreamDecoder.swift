@@ -4,6 +4,8 @@ import Foundation
 import Synchronization
 
 actor MP3StreamDecoder {
+    private static let chunkSize = 4_096
+    private static let formatProbeBytes = 256 * 1_024
     private let session: URLSession
     private let end: Mutex<(@Sendable () -> Void)?>
     private var bytes: URLSession.AsyncBytes.Iterator?
@@ -31,6 +33,8 @@ actor MP3StreamDecoder {
     deinit { cancel() }
 
     func open(_ request: URLRequest, duration: TimeInterval) async throws -> FileDecoder.Format {
+        var opened = false
+        defer { if !opened { cancel() } }
         let (body, response) = try await session.bytes(for: request)
         guard let response = response as? HTTPURLResponse, response.statusCode == 200,
               let mime = response.mimeType, ["audio/mpeg", "audio/mp3", "application/octet-stream"].contains(mime) else {
@@ -40,7 +44,10 @@ actor MP3StreamDecoder {
         bytes = body.makeAsyncIterator()
         let parser = try MP3PacketParser()
         self.parser = parser
-        while parser.format == nil, !reachedEnd { try await readPackets(into: parser) }
+        for _ in stride(from: 0, to: Self.formatProbeBytes, by: Self.chunkSize) {
+            guard parser.format == nil, !reachedEnd else { break }
+            try await readPackets(into: parser)
+        }
         guard let input = parser.format, input.streamDescription.pointee.mFormatID == kAudioFormatMPEGLayer3,
               let output = AVAudioFormat(standardFormatWithSampleRate: input.sampleRate, channels: input.channelCount),
               let converter = AVAudioConverter(from: input, to: output)
@@ -48,8 +55,9 @@ actor MP3StreamDecoder {
         self.output = output
         inputFormat = input.streamDescription.pointee
         self.converter = converter
+        opened = true
         return FileDecoder.Format(sampleRate: output.sampleRate, channels: output.channelCount,
-                                  duration: duration, codec: "MP3")
+                                  duration: duration, sourceSampleRate: input.sampleRate, codec: "MP3")
     }
 
     func next() async throws -> sending AVAudioPCMBuffer? {
@@ -79,8 +87,8 @@ actor MP3StreamDecoder {
     private func readPackets(into parser: MP3PacketParser) async throws {
         guard var iterator = bytes else { return }
         var chunk = Data()
-        chunk.reserveCapacity(4_096)
-        while chunk.count < 4_096 {
+        chunk.reserveCapacity(Self.chunkSize)
+        while chunk.count < Self.chunkSize {
             guard let byte = try await iterator.next() else {
                 reachedEnd = true
                 break

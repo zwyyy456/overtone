@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import OvertoneCore
 
 @MainActor
 final class NativePlayback {
@@ -27,6 +28,8 @@ final class NativePlayback {
         let entryID: UUID
         let decoder: Decoder
         let format: FileDecoder.Format
+        let transport: String
+        let remote: RemoteBytes.Resource?
         var nextMediaTime: Double
         var completedTime: Double
         var firstBuffer: AVAudioPCMBuffer?
@@ -35,19 +38,22 @@ final class NativePlayback {
         var failure: (any Error)?
 
         init(entryID: UUID, decoder: Decoder, format: FileDecoder.Format,
-             position: Double, firstBuffer: AVAudioPCMBuffer) {
+             transport: String, remote: RemoteBytes.Resource?, position: Double, firstBuffer: AVAudioPCMBuffer) {
             self.entryID = entryID
             self.decoder = decoder
             self.format = format
+            self.transport = transport
+            self.remote = remote
             nextMediaTime = position
             completedTime = position
             self.firstBuffer = firstBuffer
         }
     }
 
-    private let engine: AVAudioEngine
-    private let node = AVAudioPlayerNode()
-    private let eq = AVAudioUnitEQ(numberOfBands: 3)
+    private var engine: AVAudioEngine
+    private var node = AVAudioPlayerNode()
+    private var eq = AVAudioUnitEQ(numberOfBands: 3)
+    private var configurationObserver: NSObjectProtocol?
     private var current: Track?
     private var successor: Track?
     private var pump: Task<Void, Never>?
@@ -55,12 +61,20 @@ final class NativePlayback {
     private var nextPlayerFrame: Int64 = 0
     private var wantsPlayback = false
     private var onEnd: (() -> Void)?
-    private var onError: ((any Error) -> Void)?
+    private var onError: ((UUID, any Error) -> Void)?
     private var onBuffering: ((Bool) -> Void)?
     private var onAdvance: ((UUID) -> Void)?
 
     init(engine: AVAudioEngine = AVAudioEngine()) {
         self.engine = engine
+        configureNodes()
+    }
+
+    isolated deinit {
+        if let configurationObserver { NotificationCenter.default.removeObserver(configurationObserver) }
+    }
+
+    private func configureNodes() {
         engine.attach(node)
         engine.attach(eq)
         for (band, frequency) in zip(eq.bands, [Float(100), 1_000, 10_000]) {
@@ -76,10 +90,39 @@ final class NativePlayback {
         if case .file = current?.decoder { return true }
         return false
     }
-    var codec: String? { current?.format.codec }
     var duration: Double { current?.format.duration ?? 0 }
-    var sampleRate: Double { current?.format.sampleRate ?? 0 }
-    var channels: AVAudioChannelCount { current?.format.channels ?? 0 }
+    var fileDuration: Double? {
+        guard let current, case .file = current.decoder else { return nil }
+        return current.format.duration
+    }
+
+    func remoteResource(for entryID: UUID) -> RemoteBytes.Resource? {
+        guard let current, current.entryID == entryID else { return nil }
+        return current.remote
+    }
+
+    func signalChain(eqEnabled: Bool) -> String? {
+        guard let current else { return nil }
+        let format = current.format
+        func rate(_ sampleRate: Double) -> String { sampleRate.formatted(.number.precision(.fractionLength(0))) }
+        let bitDepth = format.sourceBitDepth.map { " · \($0)-bit" } ?? ""
+        let resampling = format.sourceSampleRate == format.sampleRate ? "" : " (SRC)"
+        var stages = [
+            [format.codec, "\(rate(format.sourceSampleRate)) Hz"].compactMap { $0 }.joined(separator: " ") + bitDepth,
+            current.transport,
+            "Float32 PCM \(rate(format.sampleRate)) Hz · \(format.channels) ch" + resampling
+        ]
+        if format.loudness?.multiplier(for: loudnessMode) ?? 1 != 1 { stages.append("Loudness compensation") }
+        if eqEnabled { stages.append("EQ") }
+        if engine.isRunning {
+            let output = engine.outputNode.outputFormat(forBus: 0)
+            if output.sampleRate > 0 && output.channelCount > 0 {
+                stages.append("Output \(rate(output.sampleRate)) Hz · \(output.channelCount) ch")
+            }
+        }
+        let timingNote = format.hasGaplessTiming ? "" : "\nGapless timing unavailable"
+        return "Native · " + stages.joined(separator: " → ") + timingNote
+    }
 
     private var playerFrame: Int64? {
         guard let time = node.lastRenderTime else { return nil }
@@ -107,13 +150,18 @@ final class NativePlayback {
     }
 
     func prepare(_ resource: PlaybackResources.Resource, entryID: UUID, at position: Double, generation: UInt64,
-                 ended: @escaping () -> Void, failed: @escaping (any Error) -> Void,
-                 buffering: @escaping (Bool) -> Void, advanced: @escaping (UUID) -> Void) async throws {
+                 reusingRemote: RemoteBytes.Resource? = nil,
+                 ended: @escaping () -> Void, failed: @escaping (UUID, any Error) -> Void,
+                 buffering: @escaping (Bool) -> Void, advanced: @escaping (UUID) -> Void,
+                 outputChanged: (@MainActor @Sendable () -> Void)? = nil) async throws {
         stop()
         context = PlaybackContext(generation: generation, batchID: UUID())
         let context = self.context
-        let track = try await open(resource, entryID: entryID, at: position)
-        guard context == self.context else { track.decoder.cancel(); throw CancellationError() }
+        let track = try await open(resource, entryID: entryID, at: position, reusingRemote: reusingRemote)
+        guard !Task.isCancelled, context == self.context else {
+            track.decoder.cancel()
+            throw CancellationError()
+        }
         let format = track.format
         guard let pcm = AVAudioFormat(standardFormatWithSampleRate: format.sampleRate, channels: format.channels)
         else { throw LibraryError.unsupportedAudio }
@@ -127,6 +175,16 @@ final class NativePlayback {
         engine.disconnectNodeOutput(eq)
         engine.connect(node, to: eq, format: pcm)
         engine.connect(eq, to: engine.mainMixerNode, format: pcm)
+        if let outputChanged {
+            configurationObserver = NotificationCenter.default.addObserver(
+                forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, self.context == context, !self.engine.isRunning else { return }
+                    outputChanged()
+                }
+            }
+        }
         try await fill(context, limit: supportsLookahead ? 4 : 1)
         if let failure = current?.failure { throw failure }
     }
@@ -136,7 +194,7 @@ final class NativePlayback {
         guard supportsLookahead, let sampleRate = current?.format.sampleRate else { return }
         if case .sequentialMP3 = resource { return }
         let track = try await open(resource, entryID: entryID, at: 0, processingSampleRate: sampleRate)
-        guard context == self.context, let current, successor == nil,
+        guard !Task.isCancelled, context == self.context, let current, successor == nil,
               track.format.channels == current.format.channels else {
             track.decoder.cancel()
             return
@@ -174,7 +232,21 @@ final class NativePlayback {
         node.pause()
     }
 
+    #if os(iOS)
+    func resetAudioObjects() {
+        stop()
+        engine = AVAudioEngine()
+        node = AVAudioPlayerNode()
+        eq = AVAudioUnitEQ(numberOfBands: 3)
+        configureNodes()
+    }
+    #endif
+
     func stop() {
+        if let configurationObserver {
+            NotificationCenter.default.removeObserver(configurationObserver)
+            self.configurationObserver = nil
+        }
         context = PlaybackContext(generation: context.generation, batchID: UUID())
         wantsPlayback = false
         pump?.cancel()
@@ -193,20 +265,51 @@ final class NativePlayback {
     }
 
     private func open(_ resource: PlaybackResources.Resource, entryID: UUID, at position: Double,
-                      processingSampleRate: Double? = nil) async throws -> Track {
+                      processingSampleRate: Double? = nil, reusingRemote: RemoteBytes.Resource? = nil) async throws -> Track {
+        do {
+            return try await openTrack(resource, entryID: entryID, at: position,
+                                       processingSampleRate: processingSampleRate, reusingRemote: reusingRemote)
+        } catch {
+            guard case let .sequentialMP3(stream) = resource, let original = stream.originalFallback else { throw error }
+            switch error {
+            case PlaybackFailure.unsupportedRepresentation, LibraryError.unsupportedAudio, LibraryError.invalidResponse:
+                try Task.checkCancellation()
+                return try await openTrack(.remote(original), entryID: entryID, at: position,
+                                           processingSampleRate: processingSampleRate, reusingRemote: reusingRemote)
+            default: throw error
+            }
+        }
+    }
+
+    private func openTrack(_ resource: PlaybackResources.Resource, entryID: UUID, at position: Double,
+                           processingSampleRate: Double?, reusingRemote: RemoteBytes.Resource?) async throws -> Track {
         let decoder: Decoder
+        let transport: String
+        let remote: RemoteBytes.Resource?
         let detectFormat: () async throws -> FileDecoder.Format
         switch resource {
         case let .local(url, root):
+            transport = "Original file"
+            remote = nil
             let file = try FileDecoder(bytes: LocalBytes(url: url, root: root))
             decoder = .file(file)
             detectFormat = { try await file.open(at: position, processingSampleRate: processingSampleRate) }
         case let .remote(request, onInitialBytes):
-            let file = try await FileDecoder(bytes: RemoteBytes.open(request, onInitialBytes: onInitialBytes))
+            transport = "HTTP Range original"
+            let bytes: RemoteBytes
+            if let reusingRemote, reusingRemote.canReuse(for: request) {
+                bytes = RemoteBytes(resource: reusingRemote)
+            } else {
+                bytes = try await RemoteBytes.open(request, onInitialBytes: onInitialBytes)
+            }
+            remote = bytes.resource
+            let file = FileDecoder(bytes: bytes)
             decoder = .file(file)
             detectFormat = { try await file.open(at: position, processingSampleRate: processingSampleRate) }
         case let .sequentialMP3(resource):
-            let stream = try resource.open(position)
+            transport = "HTTP MP3 transcode"
+            remote = nil
+            let stream = try await resource.open(position)
             let mp3 = MP3StreamDecoder(session: stream.transport, end: stream.end)
             decoder = .sequential(mp3)
             detectFormat = { try await mp3.open(stream.request, duration: resource.duration) }
@@ -219,7 +322,8 @@ final class NativePlayback {
             try Task.checkCancellation()
             let start = if case .file = decoder { FileDecoder.seekPosition(position, duration: format.duration) }
             else { min(position, format.duration) }
-            return Track(entryID: entryID, decoder: decoder, format: format, position: start, firstBuffer: first)
+            return Track(entryID: entryID, decoder: decoder, format: format, transport: transport, remote: remote,
+                         position: start, firstBuffer: first)
         } onCancel: {
             decoder.cancel()
         }
@@ -278,7 +382,7 @@ final class NativePlayback {
     }
 
     private func consumed(_ segment: ScheduledSegment, token: UUID) {
-        guard segment.context == context,
+        guard segment.context == context, engine.isRunning,
               let track = current?.token == token ? current : successor,
               track.token == token else { return }
         track.segments.removeAll { $0.playerStartFrame == segment.playerStartFrame }
@@ -297,7 +401,9 @@ final class NativePlayback {
             guard let self else { return }
             do { try await fill(context) }
             catch is CancellationError {}
-            catch { if context == self.context { onError?(error) } }
+            catch {
+                if context == self.context, let current { onError?(current.entryID, error) }
+            }
             guard context == self.context else { return }
             pump = nil
             finishEntries()
@@ -306,7 +412,7 @@ final class NativePlayback {
 
     private func finishEntries() {
         while let current, current.finished, current.segments.isEmpty {
-            if let failure = current.failure { onError?(failure); return }
+            if let failure = current.failure { onError?(current.entryID, failure); return }
             self.current = successor
             successor = nil
             if let next = self.current {

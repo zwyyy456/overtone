@@ -1,4 +1,5 @@
 import Foundation
+import OvertoneCore
 import GRDB
 
 extension Library {
@@ -37,19 +38,21 @@ extension Library {
         }
     }
 
-    func cloudAcknowledge(_ key: CloudKey, revision: Int64, systemFields: Data) async throws {
+    func cloudAcknowledge(_ key: CloudKey, revision: Int64, systemFields: Data, modifiedAt: TimeInterval? = nil) async throws {
         try await pool.write { db in
             try db.execute(sql: """
-                UPDATE cloud_record_state SET acknowledged_revision = ?, system_fields = ?,
+                UPDATE cloud_record_state SET acknowledged_revision = ?,
+                    system_fields = CASE WHEN server_modified_at IS NULL OR ? >= server_modified_at THEN ? ELSE system_fields END,
+                    server_modified_at = CASE WHEN server_modified_at IS NULL OR ? >= server_modified_at THEN ? ELSE server_modified_at END,
                     inflight_revision = CASE WHEN inflight_revision = ? THEN NULL ELSE inflight_revision END
                 WHERE record_type = ? AND public_uuid = ? AND acknowledged_revision < ?
                   AND ? <= local_revision AND ? <= inflight_revision
-                """, arguments: [revision, systemFields, revision, key.kind.rawValue, key.id.uuidString,
-                                 revision, revision, revision])
+                """, arguments: [revision, modifiedAt, systemFields, modifiedAt, modifiedAt, revision,
+                                 key.kind.rawValue, key.id.uuidString, revision, revision, revision])
         }
     }
 
-    func cloudReceive(_ payload: CloudRecord, systemFields: Data?) async throws {
+    func cloudReceive(_ payload: CloudRecord, systemFields: Data?, modifiedAt: TimeInterval? = nil) async throws {
         try await pool.write { db in
             let key = payload.key
             let stamps = payload.stamps
@@ -65,9 +68,21 @@ extension Library {
             }
             if let systemFields {
                 try db.execute(sql: """
-                    INSERT INTO cloud_record_state(record_type,public_uuid,system_fields) VALUES (?,?,?)
-                    ON CONFLICT(record_type,public_uuid) DO UPDATE SET system_fields = excluded.system_fields
-                    """, arguments: [key.kind.rawValue, key.id.uuidString, systemFields])
+                    INSERT INTO cloud_record_state(record_type,public_uuid,system_fields,server_modified_at) VALUES (?,?,?,?)
+                    ON CONFLICT(record_type,public_uuid) DO UPDATE SET system_fields = excluded.system_fields,
+                        server_modified_at = excluded.server_modified_at
+                    WHERE cloud_record_state.server_modified_at IS NULL
+                       OR excluded.server_modified_at >= cloud_record_state.server_modified_at
+                    """, arguments: [key.kind.rawValue, key.id.uuidString, systemFields, modifiedAt])
+                let acceptedServerFields = db.changesCount > 0
+                if merged != payload {
+                    // A changed merge needs a revision of its own, even while an older save is in flight.
+                    try db.execute(sql: """
+                        UPDATE cloud_record_state SET local_revision = local_revision + 1
+                        WHERE record_type = ? AND public_uuid = ?
+                          AND (? OR (? AND local_revision = acknowledged_revision))
+                        """, arguments: [key.kind.rawValue, key.id.uuidString, merged != current, acceptedServerFields])
+                }
             }
         }
     }

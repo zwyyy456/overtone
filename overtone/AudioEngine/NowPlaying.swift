@@ -1,26 +1,23 @@
 import Foundation
+import OvertoneCore
 import MediaPlayer
 
 @MainActor
 final class NowPlaying {
     private var targets: [(MPRemoteCommand, Any)] = []
     private var lease: UUID?
+    var ownsCommands: Bool { lease != nil }
 
-    func activate(play: @escaping @MainActor @Sendable () -> Void,
-                  pause: @escaping @MainActor @Sendable () -> Void,
-                  toggle: @escaping @MainActor @Sendable () -> Void,
-                  next: @escaping @MainActor @Sendable () -> Void,
-                  previous: @escaping @MainActor @Sendable () -> Void,
-                  seek: @escaping @MainActor @Sendable (Double) -> Void) {
+    func activate(send: @escaping @MainActor @Sendable (PlaybackCommand) -> Void) {
         guard targets.isEmpty else { return }
         let lease = UUID()
         self.lease = lease
         let center = MPRemoteCommandCenter.shared()
-        bind(center.playCommand, lease: lease, play)
-        bind(center.pauseCommand, lease: lease, pause)
-        bind(center.togglePlayPauseCommand, lease: lease, toggle)
-        bind(center.nextTrackCommand, lease: lease, next)
-        bind(center.previousTrackCommand, lease: lease, previous)
+        bind(center.playCommand, lease: lease) { send(.play) }
+        bind(center.pauseCommand, lease: lease) { send(.pause) }
+        bind(center.togglePlayPauseCommand, lease: lease) { send(.toggle) }
+        bind(center.nextTrackCommand, lease: lease) { send(.next) }
+        bind(center.previousTrackCommand, lease: lease) { send(.previous) }
         let command = center.changePlaybackPositionCommand
         command.isEnabled = true
         targets.append((command, command.addTarget { [weak self] event in
@@ -28,7 +25,7 @@ final class NowPlaying {
             let seconds = event.positionTime
             Task { @MainActor in
                 guard self?.lease == lease else { return }
-                seek(seconds)
+                send(.seek(seconds))
             }
             return .success
         }))
@@ -45,13 +42,14 @@ final class NowPlaying {
         }))
     }
 
-    func publish(_ entry: QueueEntry, position: Double, duration: Double, playing: Bool) {
-        guard !targets.isEmpty else { return }
+    func publish(_ snapshot: PlaybackSnapshot) {
+        guard !targets.isEmpty, let entry = snapshot.current else { return }
+        let playing = snapshot.phase == .playing
         MPNowPlayingInfoCenter.default().nowPlayingInfo = [
             MPMediaItemPropertyTitle: entry.display.title,
             MPMediaItemPropertyArtist: entry.display.artists.joined(separator: ", "),
-            MPMediaItemPropertyPlaybackDuration: duration,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: position,
+            MPMediaItemPropertyPlaybackDuration: snapshot.duration,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: snapshot.position,
             MPNowPlayingInfoPropertyPlaybackRate: playing ? 1.0 : 0.0
         ]
         #if os(macOS)

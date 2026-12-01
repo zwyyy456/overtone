@@ -1,4 +1,5 @@
 import Foundation
+import OvertoneCore
 
 actor LyricsService {
     enum LookupError: LocalizedError {

@@ -1,4 +1,5 @@
 import AVFoundation
+import Darwin
 import Foundation
 
 struct TrackFile: Sendable {
@@ -12,16 +13,18 @@ struct TrackFile: Sendable {
     }
 
     func revision() throws -> String {
-        try withAccess {
-            var fresh = url
-            fresh.removeAllCachedResourceValues()
-            let values = try fresh.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .creationDateKey])
-            guard let size = values.fileSize, let modified = values.contentModificationDate else {
-                throw LibraryError.unsupportedAudio
-            }
-            let created = values.creationDate?.timeIntervalSinceReferenceDate ?? 0
-            return "\(size):\(modified.timeIntervalSinceReferenceDate):\(created)"
+        try withAccess { try Self.revision(at: url) }
+    }
+
+    // The caller holds any security-scoped access for the file.
+    static func revision(at url: URL) throws -> String {
+        var info = stat()
+        try url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { throw CocoaError(.fileReadInvalidFileName) }
+            guard fstatat(AT_FDCWD, path, &info, 0) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         }
+        return "\(info.st_dev):\(info.st_ino):\(info.st_size):\(info.st_mtimespec.tv_sec):\(info.st_mtimespec.tv_nsec):"
+            + "\(info.st_ctimespec.tv_sec):\(info.st_ctimespec.tv_nsec)"
     }
 
     @concurrent func embeddedLyrics() async throws -> String? {
@@ -31,7 +34,8 @@ struct TrackFile: Sendable {
         return try await AVURLAsset(url: url).load(.lyrics)
     }
 
-    @concurrent func embeddedArtwork() async throws -> Data? {
+    func embeddedArtwork(isolation: isolated (any Actor)? = #isolation) async throws -> Data? {
+        try Task.checkCancellation()
         let accessing = root.startAccessingSecurityScopedResource()
         defer { if accessing { root.stopAccessingSecurityScopedResource() } }
         let tags = CompleteFileTags.artwork(url)

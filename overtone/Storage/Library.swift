@@ -1,4 +1,5 @@
 import Foundation
+import OvertoneCore
 import GRDB
 
 struct Source: Identifiable, Sendable {
@@ -9,7 +10,9 @@ struct Source: Identifiable, Sendable {
     var bookmark: Data? = nil
     var tagMode: WebDAVTagMode = .paths
     var isBound = true
+    var bindingRevision: Int64? = nil
     var credentialSpace: UUID? = nil
+    var prefersPlexMP3 = false
 }
 
 struct LibraryTrack: Identifiable, Sendable {
@@ -19,7 +22,7 @@ struct LibraryTrack: Identifiable, Sendable {
     let source: String
     let kind: SourceKind?
     let available: Bool
-    let favorite: Bool
+    var favorite: Bool
     var rating: Int? = nil
     var hasVersions = false
 
@@ -62,6 +65,15 @@ struct Library: Sendable {
         migrator.registerMigration("search-analysis-index") { db in
             try db.execute(sql: "CREATE INDEX search_document_analysis ON search_document(analyzer_version, source_track_id)")
         }
+        migrator.registerMigration("cloud-system-fields-modification-date") { db in
+            try db.execute(sql: "ALTER TABLE cloud_record_state ADD COLUMN server_modified_at REAL")
+        }
+        migrator.registerMigration("source-binding-revision") { db in
+            try db.execute(sql: "ALTER TABLE source_binding ADD COLUMN binding_revision INTEGER NOT NULL DEFAULT 0")
+        }
+        migrator.registerMigration("source-collection-keys") { db in
+            try db.execute(sql: Self.updateCollectionKeysSQL)
+        }
         try migrator.migrate(pool)
         try pool.write { db in
             try db.execute(sql: "UPDATE scan_run SET state = 'cancelled' WHERE state = 'running'")
@@ -72,7 +84,8 @@ struct Library: Sendable {
         try await pool.read { db in
             try Row.fetchAll(db, sql: """
                 SELECT public_uuid, provider_kind, display_name, endpoint_override, bookmark_data,
-                    json_extract(local_config_json, '$.tagProbeBytes') AS tag_probe_bytes,
+                    json_extract(local_config_json, '$.tagProbeBytes') AS tag_probe_bytes, binding_revision,
+                    coalesce(json_extract(local_config_json, '$.prefersPlexMP3'), 0) AS prefers_plex_mp3,
                     coalesce(binding_state IN ('ready','offline'), 0) AS is_bound
                 FROM source_instance LEFT JOIN source_binding ON source_instance_id = source_instance.id
                 WHERE is_deleted = 0 ORDER BY display_name, source_instance.id
@@ -81,7 +94,8 @@ struct Library: Sendable {
                            name: row["display_name"], endpoint: (row["endpoint_override"] as String?).flatMap(URL.init(string:)),
                            bookmark: row["bookmark_data"],
                            tagMode: WebDAVTagMode(rawValue: (row["tag_probe_bytes"] as Int?) ?? 0) ?? .paths,
-                           isBound: row["is_bound"])
+                           isBound: row["is_bound"], bindingRevision: row["binding_revision"],
+                           prefersPlexMP3: row["prefers_plex_mp3"])
                 }
         }
     }
@@ -108,7 +122,8 @@ struct Library: Sendable {
                 SELECT id, ?, ?, 'ready', json_object('tagProbeBytes',?) FROM source_instance WHERE public_uuid = ?
                 ON CONFLICT(source_instance_id) DO UPDATE SET endpoint_override = excluded.endpoint_override,
                     bookmark_data = excluded.bookmark_data, binding_state = 'ready',
-                    local_config_json = json_set(source_binding.local_config_json, '$.tagProbeBytes', ?)
+                    local_config_json = json_set(source_binding.local_config_json, '$.tagProbeBytes', ?),
+                    binding_revision = source_binding.binding_revision + 1
                 """, arguments: [source.endpoint?.absoluteString, source.bookmark, source.tagMode.rawValue,
                                  source.id.uuidString, source.tagMode.rawValue])
         }
@@ -117,9 +132,21 @@ struct Library: Sendable {
     func disconnectSource(_ id: UUID) async throws {
         try await pool.write { db in
             try db.execute(sql: """
-                UPDATE source_binding SET binding_state = 'needs_authorization'
+                UPDATE source_binding SET binding_state = 'needs_authorization', binding_revision = binding_revision + 1
                 WHERE source_instance_id = (SELECT id FROM source_instance WHERE public_uuid = ?)
                 """, arguments: [id.uuidString])
+        }
+    }
+
+    func setPlexMP3(_ enabled: Bool, for source: Source) async throws {
+        try await pool.write { db in
+            try db.execute(sql: """
+                UPDATE source_binding SET local_config_json = json_set(local_config_json, '$.prefersPlexMP3', ?)
+                WHERE binding_revision = ? AND binding_state IN ('ready', 'offline')
+                  AND source_instance_id = (
+                      SELECT id FROM source_instance WHERE public_uuid = ? AND provider_kind = 'plex' AND is_deleted = 0
+                  )
+                """, arguments: [enabled, source.bindingRevision, source.id.uuidString])
         }
     }
 
@@ -135,14 +162,16 @@ struct Library: Sendable {
     }
 
     func scan(_ source: Source, provider: any MusicSourceProvider) async throws {
+        let binding = try await pool.read { try Self.scanBinding($0, source: source) }
         let scopes = try await provider.scanScopes()
         for scope in scopes {
-            try await scan(source, provider: provider, scopeKey: scope)
+            try await scanScope(source, provider: provider, scopeKey: scope, mode: .full, binding: binding)
         }
         try Task.checkCancellation()
         let liveScopes = String(decoding: try JSONEncoder().encode(scopes), as: UTF8.self)
         try await pool.write { db in
             try Task.checkCancellation()
+            try Self.requireScanBinding(db, source: source, revision: binding)
             try db.execute(sql: """
                 UPDATE source_track SET missing_full_scans = missing_full_scans + 1,
                     availability = CASE WHEN missing_full_scans >= 1 THEN 'missing' ELSE 'suspected_missing' END
@@ -157,17 +186,44 @@ struct Library: Sendable {
 
     func scan(_ source: Source, provider: any MusicSourceProvider,
               scopeKey: String, mode: ScanRequest.Mode = .full) async throws {
+        let binding = try await pool.read { try Self.scanBinding($0, source: source) }
+        try await scanScope(source, provider: provider, scopeKey: scopeKey, mode: mode, binding: binding)
+    }
+
+    func indexAppleMusicLibrarySong(_ item: SourceTrackSnapshot, source: Source) async throws {
+        guard source.kind == .appleMusic, item.reference.sourceID == source.id, item.reference.namespace == "library"
+        else { throw LibraryError.invalidResponse }
+        try await pool.write { db in
+            _ = try Self.scanBinding(db, source: source)
+            let scope = try Self.scanScopeRow(db, source: source, key: "library")
+            let scopeID: Int64 = scope["id"]
+            // An ongoing full scan may have started before Apple Music added this song.
+            let generation = try Int64.fetchOne(db, sql: """
+                SELECT coalesce(max(generation), 0) FROM scan_run WHERE scope_id = ?
+                """, arguments: [scopeID])!
+            try Self.index(db, item, scope: scopeID, generation: generation)
+        }
+    }
+
+    private static func scanScopeRow(_ db: Database, source: Source, key: String) throws -> Row {
+        try db.execute(sql: """
+            INSERT OR IGNORE INTO scan_scope(source_instance_id,scope_key)
+            SELECT id, ? FROM source_instance WHERE public_uuid = ? AND is_deleted = 0
+            """, arguments: [key, source.id.uuidString])
+        guard let scope = try Row.fetchOne(db, sql: """
+            SELECT scan_scope.id, committed_cursor
+            FROM scan_scope JOIN source_instance ON source_instance.id = source_instance_id
+            WHERE public_uuid = ? AND scope_key = ? AND is_deleted = 0
+            """, arguments: [source.id.uuidString, key]) else { throw LibraryError.invalidPage }
+        return scope
+    }
+
+    private func scanScope(_ source: Source, provider: any MusicSourceProvider,
+                           scopeKey: String, mode: ScanRequest.Mode, binding: Int64) async throws {
         let isFull = mode == .full
         let run = try await pool.write { db -> (scope: Int64, generation: Int64, id: Int64, cursor: Data?) in
-            try db.execute(sql: """
-                INSERT OR IGNORE INTO scan_scope(source_instance_id,scope_key)
-                SELECT id, ? FROM source_instance WHERE public_uuid = ? AND is_deleted = 0
-                """, arguments: [scopeKey, source.id.uuidString])
-            guard let scope = try Row.fetchOne(db, sql: """
-                SELECT scan_scope.id, committed_cursor
-                FROM scan_scope JOIN source_instance ON source_instance.id = source_instance_id
-                WHERE public_uuid = ? AND scope_key = ? AND is_deleted = 0
-                """, arguments: [source.id.uuidString, scopeKey]) else { throw LibraryError.invalidPage }
+            try Self.requireScanBinding(db, source: source, revision: binding)
+            let scope = try Self.scanScopeRow(db, source: source, key: scopeKey)
             let scopeID: Int64 = scope["id"]
             let generation = try Int64.fetchOne(db, sql: """
                 SELECT coalesce(max(generation), 0) + 1 FROM scan_run WHERE scope_id = ?
@@ -192,6 +248,7 @@ struct Library: Sendable {
                       !isFull || page.explicitDeletions.isEmpty else { throw LibraryError.invalidPage }
                 try Task.checkCancellation()
                 try await pool.write { db in
+                    try Self.requireScanBinding(db, source: source, revision: binding)
                     for item in page.items {
                         guard item.reference.sourceID == source.id else { throw LibraryError.invalidPage }
                         try Self.index(db, item, scope: run.scope, generation: run.generation)
@@ -235,6 +292,22 @@ struct Library: Sendable {
         }
     }
 
+    private static func scanBinding(_ db: Database, source: Source) throws -> Int64 {
+        guard let revision = try Int64.fetchOne(db, sql: """
+            SELECT sb.binding_revision FROM source_instance si JOIN source_binding sb ON sb.source_instance_id = si.id
+            WHERE si.public_uuid = ? AND si.is_deleted = 0 AND sb.binding_state IN ('ready','offline')
+              AND sb.endpoint_override IS ? AND sb.bookmark_data IS ?
+              AND coalesce(json_extract(sb.local_config_json, '$.tagProbeBytes'), 0) = ?
+            """, arguments: [source.id.uuidString, source.endpoint?.absoluteString, source.bookmark, source.tagMode.rawValue])
+        else { throw CancellationError() }
+        if let expected = source.bindingRevision, expected != revision { throw CancellationError() }
+        return revision
+    }
+
+    private static func requireScanBinding(_ db: Database, source: Source, revision: Int64) throws {
+        guard try scanBinding(db, source: source) == revision else { throw CancellationError() }
+    }
+
     private func finishScan(_ id: Int64, state: String) throws {
         try pool.write { db in
             try db.execute(sql: "UPDATE scan_run SET state = ?, finished_at_ms = ? WHERE id = ? AND state = 'running'",
@@ -242,7 +315,46 @@ struct Library: Sendable {
         }
     }
 
-    func tracks(search: String = "", source: UUID? = nil, favorites: Bool = false, offset: Int = 0, foldVersions: Bool = false) async throws -> [LibraryTrack] {
+    func localScanSnapshots(for sourceID: UUID, revisions: [String: String]) async throws -> [String: SourceTrackSnapshot] {
+        guard !revisions.isEmpty else { return [:] }
+        let candidates = String(decoding: try JSONEncoder().encode(revisions), as: UTF8.self)
+        return try await pool.read { db in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT st.remote_id, st.source_metadata_json, st.provider_payload_json, files.value AS revision
+                FROM json_each(?) files
+                JOIN source_instance si ON si.public_uuid = ? AND si.is_deleted = 0
+                JOIN source_track st ON st.source_instance_id = si.id AND st.remote_namespace = 'file'
+                    AND st.remote_id = files.key AND json_extract(st.provider_payload_json, '$.fileRevision') = files.value
+                """, arguments: [candidates, sourceID.uuidString])
+            return try rows.reduce(into: [:]) { snapshots, row in
+                let path: String = row["remote_id"]
+                let display = try JSONDecoder().decode(TrackSnapshot.self, from: Data((row["source_metadata_json"] as String).utf8))
+                snapshots[path] = SourceTrackSnapshot(reference: SourceItemRef(sourceID: sourceID, namespace: "file", remoteID: path),
+                    display: display, providerRevision: row["revision"], metadataJSON: Data((row["provider_payload_json"] as String).utf8))
+            }
+        }
+    }
+
+    func tracks(_ query: LibraryQuery) async throws -> [LibraryTrack] {
+        switch query.scope {
+        case .songs:
+            try await tracks(search: query.search, offset: query.offset, foldVersions: query.search.isEmpty)
+        case let .source(id):
+            try await tracks(search: query.search, source: id, offset: query.offset)
+        case let .album(sourceID, key):
+            try await tracks(search: query.search, source: sourceID, offset: query.offset, collection: (.albums, key))
+        case let .artist(sourceID, key):
+            try await tracks(search: query.search, source: sourceID, offset: query.offset, collection: (.artists, key))
+        case .favorites:
+            try await tracks(search: query.search, favorites: true, offset: query.offset)
+        case let .playlist(id):
+            try await playlistTracks(id)
+        }
+    }
+
+    func tracks(search: String = "", source: UUID? = nil, favorites: Bool = false, offset: Int = 0, foldVersions: Bool = false,
+                collection: (kind: LibraryCollectionKind, key: String)? = nil) async throws -> [LibraryTrack] {
+        if favorites { return try await favoriteTracks(search: search, source: source, offset: offset) }
         let pattern = SearchAnalysis.matchPattern(search)
         return try await pool.read { db in
             let fts = pattern.isEmpty ? "" : """
@@ -259,7 +371,10 @@ struct Library: Sendable {
                 conditions.append("si.public_uuid = ?")
                 arguments += [source.uuidString]
             }
-            if favorites { conditions.append("ua.favorite = 1 AND ua.is_deleted = 0") }
+            if let collection {
+                conditions.append("st.\(collection.kind.keyColumn) = ? AND st.availability <> 'missing'")
+                arguments += [collection.key]
+            }
             if foldVersions {
                 conditions.append("""
                     (lt.grouping_kind = 'independent' OR st.id = (
@@ -291,15 +406,7 @@ struct Library: Sendable {
                        st.remote_namespace, st.remote_id, st.effective_title, st.effective_artist,
                        st.effective_album, st.duration_ms, st.availability, coalesce(ua.favorite,0) AS favorite, ua.rating,
                        coalesce(sb.binding_state IN ('ready','offline'),0) AS is_bound,
-                       EXISTS (
-                           SELECT 1 FROM logical_track candidate
-                           JOIN source_track version ON version.logical_track_id = candidate.id
-                           JOIN source_instance vs ON vs.id = version.source_instance_id
-                           WHERE (candidate.id = lt.id OR (candidate.match_key = lt.match_key
-                               AND lt.match_key NOT LIKE ' %' AND candidate.grouping_kind = 'independent'))
-                           AND vs.is_deleted = 0 AND version.id <> st.id
-                           AND (candidate.id = lt.id OR version.source_instance_id <> st.source_instance_id)
-                       ) AS has_versions
+                       \(Self.hasVersionsSQL)
                 FROM source_track st JOIN source_instance si ON si.id = st.source_instance_id
                 JOIN logical_track lt ON lt.id = st.logical_track_id
                 LEFT JOIN source_binding sb ON sb.source_instance_id = si.id
@@ -308,6 +415,123 @@ struct Library: Sendable {
                 WHERE \(conditions.joined(separator: " AND "))
                 ORDER BY \(order) LIMIT ? OFFSET ?
                 """, arguments: arguments).map { Self.track($0) }
+        }
+    }
+
+    private static let hasVersionsSQL = """
+        EXISTS (
+            SELECT 1 FROM logical_track candidate
+            JOIN source_track version ON version.logical_track_id = candidate.id
+            JOIN source_instance vs ON vs.id = version.source_instance_id
+            WHERE (candidate.id = lt.id OR (candidate.match_key = lt.match_key
+                AND lt.match_key NOT LIKE ' %' AND candidate.grouping_kind = 'independent'))
+            AND vs.is_deleted = 0 AND version.id <> st.id
+            AND (candidate.id = lt.id OR version.source_instance_id <> st.source_instance_id)
+        ) AS has_versions
+        """
+
+    private func favoriteTracks(search: String, source: UUID?, offset: Int) async throws -> [LibraryTrack] {
+        let pattern = SearchAnalysis.matchPattern(search)
+        let searching = !pattern.isEmpty
+        let terms = SearchAnalysis.terms(in: search).map { $0.lowercased() }
+        let title = "coalesce(st.effective_title, json_extract(ua.display_snapshot_json, '$.title'), '')"
+        let metadata = """
+            lower(\(title) || ' ' || coalesce(json_extract(ua.display_snapshot_json, '$.artists'), '')
+                || ' ' || coalesce(json_extract(ua.display_snapshot_json, '$.album'), ''))
+            """
+        var arguments: StatementArguments = []
+        if searching { arguments += [pattern] }
+        var conditions = ["ua.favorite = 1", "ua.is_deleted = 0"]
+        if let source {
+            conditions.append("ua.source_public_uuid = ?")
+            arguments += [source.uuidString]
+        }
+        if searching {
+            conditions.append("""
+                (matches.relevance IS NOT NULL OR (st.id IS NULL AND NOT EXISTS (
+                    SELECT 1 FROM json_each(?) term WHERE instr(\(metadata), term.value) = 0
+                )))
+                """)
+            let exact = search.trimmingCharacters(in: .whitespacesAndNewlines)
+            arguments += [String(decoding: try JSONEncoder().encode(terms), as: UTF8.self), exact, exact]
+        }
+        arguments += [Self.pageSize, offset]
+        let cte = searching ? """
+            WITH matches AS MATERIALIZED (
+                SELECT sd.source_track_id, bm25(search_fts, 10, 8, 6, 2, 4, 3, 1) AS relevance
+                FROM search_fts JOIN search_document sd ON sd.id = search_fts.rowid WHERE search_fts MATCH ?
+            )
+            """ : ""
+        let ranking = searching ? """
+            (\(title) = ? COLLATE NOCASE) DESC,
+            (? COLLATE NOCASE IN (st.effective_artist, st.effective_album)) DESC, coalesce(matches.relevance, 0),
+            """ : ""
+        let bindings = arguments
+        let filters = conditions.joined(separator: " AND ")
+        return try await pool.read { db in
+            try Row.fetchAll(db, sql: """
+                \(cte)
+                SELECT coalesce(st.public_uuid, ua.public_uuid) AS public_uuid,
+                    ua.source_public_uuid AS source_uuid, ua.remote_namespace, ua.remote_id,
+                    si.display_name, si.provider_kind, st.effective_title, st.effective_artist,
+                    st.effective_album, st.duration_ms, st.availability, ua.favorite, ua.rating,
+                    ua.display_snapshot_json, ua.user_overrides_json,
+                    coalesce(sb.binding_state IN ('ready','offline'),0) AS is_bound, \(Self.hasVersionsSQL)
+                FROM user_asset ua
+                LEFT JOIN source_instance si ON si.public_uuid = ua.source_public_uuid AND si.is_deleted = 0
+                LEFT JOIN source_binding sb ON sb.source_instance_id = si.id
+                LEFT JOIN source_track st ON st.id = ua.resolved_source_track_id AND st.source_instance_id = si.id
+                LEFT JOIN logical_track lt ON lt.id = st.logical_track_id
+                \(searching ? "LEFT JOIN matches ON matches.source_track_id = st.id" : "")
+                WHERE \(filters)
+                ORDER BY \(ranking) coalesce(st.sort_title, lower(\(title))), ua.public_uuid LIMIT ? OFFSET ?
+                """, arguments: bindings).map { row in
+                    let json: String = row["display_snapshot_json"]
+                    guard (row["effective_title"] as String?) == nil, json != "{}" else { return Self.track(row) }
+                    let snapshot = try JSONDecoder().decode(TrackSnapshot.self, from: Data(json.utf8))
+                    return try Self.track(row, fallback: Self.effective(snapshot, overrides: row["user_overrides_json"]))
+                }
+        }
+    }
+
+    func applyingCatalogPreferences(to tracks: [LibraryTrack], sourceID: UUID) async throws -> [LibraryTrack] {
+        let ids = String(decoding: try JSONEncoder().encode(tracks.map(\.reference.remoteID)), as: UTF8.self)
+        return try await pool.read { db in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT remote_id, favorite, rating FROM user_asset
+                WHERE is_deleted = 0 AND source_public_uuid = ? AND remote_namespace = 'catalog'
+                    AND remote_id IN (SELECT value FROM json_each(?))
+                """, arguments: [sourceID.uuidString, ids])
+            let preferences = Dictionary(uniqueKeysWithValues: rows.map { ($0["remote_id"] as String, $0) })
+            return tracks.map { track in
+                guard let saved = preferences[track.reference.remoteID] else { return track }
+                var track = track
+                track.favorite = saved["favorite"]
+                track.rating = saved["rating"]
+                return track
+            }
+        }
+    }
+
+    struct PlexStatistics: Sendable, Equatable {
+        let viewCount: Int?
+        let userRating: Double?
+    }
+
+    func plexStatistics(for reference: SourceItemRef) async throws -> PlexStatistics? {
+        guard reference.namespace == "ratingKey" else { return nil }
+        return try await pool.read { db in
+            guard let row = try Row.fetchOne(db, sql: """
+                SELECT json_extract(st.provider_payload_json, '$.viewCount') AS view_count,
+                       json_extract(st.provider_payload_json, '$.userRating') AS user_rating
+                FROM source_track st JOIN source_instance si ON si.id = st.source_instance_id
+                WHERE si.public_uuid = ? AND si.provider_kind = 'plex' AND si.is_deleted = 0
+                  AND st.remote_namespace = 'ratingKey' AND st.remote_id = ?
+                """, arguments: [reference.sourceID.uuidString, reference.remoteID]) else { return nil }
+            let viewCount: Int? = row["view_count"]
+            let userRating: Double? = row["user_rating"]
+            guard viewCount != nil || userRating != nil else { return nil }
+            return PlexStatistics(viewCount: viewCount, userRating: userRating)
         }
     }
 
@@ -561,6 +785,22 @@ struct Library: Sendable {
 
     private static func index(_ db: Database, _ item: SourceTrackSnapshot, scope: Int64, generation: Int64) throws {
         let ref = item.reference
+        let existing = try Row.fetchOne(db, sql: """
+            SELECT st.id, st.public_uuid, st.metadata_version, st.source_metadata_json, st.enrichment_json,
+                   json_extract(st.provider_payload_json, '$.etag') AS etag,
+                   json_extract(st.provider_payload_json, '$.plexRevision') AS plex_revision,
+                   json_extract(st.provider_payload_json, '$.fileRevision') AS file_revision
+            FROM source_track st JOIN source_instance si ON si.id = source_instance_id
+            WHERE si.public_uuid = ? AND remote_namespace = ? AND remote_id = ?
+            """, arguments: [ref.sourceID.uuidString, ref.namespace, ref.remoteID])
+        if let existing, ref.namespace == "file", let revision = item.providerRevision,
+           (existing["file_revision"] as String?) == revision {
+            try db.execute(sql: """
+                UPDATE source_track SET scan_scope_id = ?, last_seen_generation = ?,
+                    availability = 'available', missing_full_scans = 0 WHERE id = ?
+                """, arguments: [scope, generation, existing["id"] as Int64])
+            return
+        }
         let display = item.display
         let artist = display.artists.joined(separator: ", ")
         let album = display.album ?? ""
@@ -569,12 +809,6 @@ struct Library: Sendable {
         }
         let metadata = String(decoding: try JSONEncoder().encode(display), as: UTF8.self)
         let payload = String(decoding: item.metadataJSON, as: UTF8.self)
-        let existing = try Row.fetchOne(db, sql: """
-            SELECT st.id, st.public_uuid, st.metadata_version, st.source_metadata_json,
-                   json_extract(st.provider_payload_json, '$.etag') AS etag, st.enrichment_json
-            FROM source_track st JOIN source_instance si ON si.id = source_instance_id
-            WHERE si.public_uuid = ? AND remote_namespace = ? AND remote_id = ?
-            """, arguments: [ref.sourceID.uuidString, ref.namespace, ref.remoteID])
 
         let rowID: Int64
         let uuid: UUID
@@ -598,14 +832,27 @@ struct Library: Sendable {
                     enrichment_json = CASE WHEN ? THEN '{}' ELSE enrichment_json END,
                     probe_after_ms = CASE WHEN ? THEN NULL ELSE probe_after_ms END WHERE id = ?
                 """, arguments: [scope, generation, metadata, payload, duration, changedRevision, changedRevision, rowID])
-            if let etag = HTTPPolicy.strongETag(item.providerRevision) {
+            if ref.namespace == "path", let etag = HTTPPolicy.strongETag(item.providerRevision) {
                 try db.execute(sql: """
                     UPDATE asset_revision SET is_current = 0 WHERE source_track_id = ?
                       AND representation_key = 'original' AND is_current = 1 AND etag <> ?
                     """, arguments: [rowID, etag])
             }
+            if ref.namespace == "ratingKey", let revision = item.providerRevision,
+               revision != (existing["plex_revision"] as String?) {
+                try db.execute(sql: """
+                    UPDATE asset_revision SET is_current = 0 WHERE source_track_id = ?
+                      AND representation_key = 'original' AND is_current = 1
+                      AND json_extract(locator_json, '$.plexRevision') IS NOT ?
+                    """, arguments: [rowID, revision])
+            }
             try Self.updateMatchKey(db, rowID: rowID, display: tagged)
-            if version == oldVersion { return }
+            if version == oldVersion {
+                if ref.namespace == "ratingKey" {
+                    try db.execute(sql: Self.updateCollectionKeysSQL + " WHERE id = ?", arguments: [rowID])
+                }
+                return
+            }
         } else {
             try db.execute(sql: "INSERT INTO logical_track(public_uuid,match_key) VALUES (?,?)",
                            arguments: [UUID().uuidString, Self.matchKey(display)])
@@ -635,14 +882,16 @@ struct Library: Sendable {
         let rowID: Int64
         let reference: SourceItemRef
         let etag: String
+        let bindingRevision: Int64
     }
 
-    func webDAVProbeCandidates(for sourceID: UUID, after rowID: Int64, budget: WebDAVTagMode) async throws -> [WebDAVProbeCandidate] {
+    func webDAVProbeCandidates(for source: Source, after rowID: Int64, budget: WebDAVTagMode) async throws -> [WebDAVProbeCandidate] {
         try await pool.read { db in
-            try Row.fetchAll(db, sql: """
+            let bindingRevision = try Self.scanBinding(db, source: source)
+            return try Row.fetchAll(db, sql: """
                 SELECT st.id, st.remote_id, json_extract(st.provider_payload_json, '$.etag') AS etag
                 FROM source_track st JOIN source_instance si ON si.id = st.source_instance_id
-                WHERE si.public_uuid = ? AND st.remote_namespace = 'path' AND st.id > ?
+                WHERE si.public_uuid = ? AND si.is_deleted = 0 AND st.remote_namespace = 'path' AND st.id > ?
                   AND st.availability = 'available'
                   AND (st.probe_after_ms IS NULL OR st.probe_after_ms <= ?)
                   AND (json_extract(st.enrichment_json, '$.contentRevision') IS NULL OR
@@ -652,41 +901,47 @@ struct Library: Sendable {
                   AND (lower(st.remote_id) GLOB '*.flac' OR lower(st.remote_id) GLOB '*.mp3'
                      OR lower(st.remote_id) GLOB '*.m4a' OR lower(st.remote_id) GLOB '*.aac')
                 ORDER BY st.id LIMIT 32
-                """, arguments: [sourceID.uuidString, rowID, Self.now, budget.rawValue]).compactMap { row in
+                """, arguments: [source.id.uuidString, rowID, Self.now, budget.rawValue]).compactMap { row in
                     guard let etag = HTTPPolicy.strongETag(row["etag"]) else { return nil }
                     return WebDAVProbeCandidate(rowID: row["id"], reference: SourceItemRef(
-                        sourceID: sourceID, namespace: "path", remoteID: row["remote_id"]), etag: etag)
+                        sourceID: source.id, namespace: "path", remoteID: row["remote_id"]), etag: etag,
+                        bindingRevision: bindingRevision)
                 }
         }
     }
 
-    func webDAVPlaybackProbeCandidate(for reference: SourceItemRef, etag: String) async throws -> WebDAVProbeCandidate? {
+    func webDAVPlaybackProbeCandidate(for reference: SourceItemRef, etag: String, bindingRevision: Int64) async throws -> WebDAVProbeCandidate? {
         try await pool.read { db in
             try Int64.fetchOne(db, sql: """
                 SELECT st.id FROM source_track st JOIN source_instance si ON si.id = st.source_instance_id
-                WHERE si.public_uuid = ? AND st.remote_namespace = 'path' AND st.remote_id = ?
+                JOIN source_binding sb ON sb.source_instance_id = si.id
+                WHERE si.public_uuid = ? AND si.is_deleted = 0 AND st.remote_namespace = 'path' AND st.remote_id = ?
+                  AND sb.binding_revision = ? AND sb.binding_state IN ('ready','offline')
                   AND st.availability = 'available' AND st.enrichment_json = '{}'
                   AND json_extract(st.provider_payload_json, '$.etag') = ?
-                """, arguments: [reference.sourceID.uuidString, reference.remoteID, etag]).map {
-                    WebDAVProbeCandidate(rowID: $0, reference: reference, etag: etag)
+                """, arguments: [reference.sourceID.uuidString, reference.remoteID, bindingRevision, etag]).map {
+                    WebDAVProbeCandidate(rowID: $0, reference: reference, etag: etag, bindingRevision: bindingRevision)
                 }
         }
     }
 
-    func apply(_ result: MetadataProbeResult, to candidate: WebDAVProbeCandidate) async throws {
+    @discardableResult
+    func apply(_ result: MetadataProbeResult, to candidate: WebDAVProbeCandidate) async throws -> Bool {
         try await pool.write { db in
             guard result.contentRevision == candidate.etag, let row = try Row.fetchOne(db, sql: """
                 SELECT st.public_uuid, st.metadata_version, st.source_metadata_json, ua.user_overrides_json
                 FROM source_track st JOIN source_instance si ON si.id = st.source_instance_id
+                JOIN source_binding sb ON sb.source_instance_id = si.id
                 LEFT JOIN user_asset ua ON ua.resolved_source_track_id = st.id AND ua.is_deleted = 0
-                WHERE st.id = ? AND si.public_uuid = ? AND st.remote_namespace = 'path'
+                WHERE st.id = ? AND si.public_uuid = ? AND si.is_deleted = 0 AND st.remote_namespace = 'path'
+                  AND sb.binding_revision = ? AND sb.binding_state IN ('ready','offline')
                   AND st.remote_id = ? AND st.availability = 'available'
                   AND json_extract(st.provider_payload_json, '$.etag') = ?
                   AND (json_extract(st.enrichment_json, '$.contentRevision') IS NULL OR
                        (json_extract(st.enrichment_json, '$.reason') = 'budget' AND
                         coalesce(json_extract(st.enrichment_json, '$.payloadBudget'), 0) < ?))
-                """, arguments: [candidate.rowID, candidate.reference.sourceID.uuidString,
-                                 candidate.reference.remoteID, candidate.etag, result.payloadBudget ?? 0]) else { return }
+                """, arguments: [candidate.rowID, candidate.reference.sourceID.uuidString, candidate.bindingRevision,
+                                 candidate.reference.remoteID, candidate.etag, result.payloadBudget ?? 0]) else { return false }
             let probe = String(decoding: try JSONEncoder().encode(result), as: UTF8.self)
             let metadata: String = row["source_metadata_json"]
             let original = try JSONDecoder().decode(TrackSnapshot.self, from: Data(metadata.utf8))
@@ -697,6 +952,7 @@ struct Library: Sendable {
             try Self.updateMatchKey(db, rowID: candidate.rowID, display: tagged)
             try Self.project(db, rowID: candidate.rowID, uuid: row["public_uuid"],
                              version: (row["metadata_version"] as Int) + 1, display: display)
+            return true
         }
     }
 
@@ -705,7 +961,12 @@ struct Library: Sendable {
             try db.execute(sql: """
                 UPDATE source_track SET probe_after_ms = ? WHERE id = ?
                   AND json_extract(provider_payload_json, '$.etag') = ?
-                """, arguments: [Self.now + 15 * 60_000, candidate.rowID, candidate.etag])
+                  AND EXISTS (
+                    SELECT 1 FROM source_binding sb JOIN source_instance si ON si.id = sb.source_instance_id
+                    WHERE sb.source_instance_id = source_track.source_instance_id AND si.is_deleted = 0
+                      AND sb.binding_revision = ? AND sb.binding_state IN ('ready','offline')
+                  )
+                """, arguments: [Self.now + 15 * 60_000, candidate.rowID, candidate.etag, candidate.bindingRevision])
         }
     }
 
@@ -761,6 +1022,7 @@ struct Library: Sendable {
             UPDATE source_track SET effective_title = ?, effective_artist = ?, effective_album = ?, sort_title = ?,
                 metadata_version = ?, indexed_version = ?, analyzer_version = 0 WHERE id = ?
             """, arguments: [display.title, artist, album, display.title.lowercased(), version, version, rowID])
+        try db.execute(sql: Self.updateCollectionKeysSQL + " WHERE id = ?", arguments: [rowID])
     }
 
     private static func userAsset(_ db: Database, _ track: LibraryTrack) throws -> UUID {
@@ -810,9 +1072,12 @@ struct Library: Sendable {
 
 enum LibraryError: LocalizedError {
     case invalidPage, inaccessibleFolder, invalidEndpoint, unsupportedAudio, invalidResponse, credentials, musicAuthorization
+    case wrongPlexServer, importInProgress, musicLibraryPending
 
     var errorDescription: String? {
         switch self {
+        case .importInProgress: "An audio import is already in progress."
+        case .wrongPlexServer: "This address belongs to a different Plex server. Reconnect the source."
         case .invalidPage: "The source returned an incomplete scan."
         case .inaccessibleFolder: "Choose the folder again to restore access."
         case .invalidEndpoint: "Enter a valid HTTP or HTTPS URL."
@@ -820,6 +1085,7 @@ enum LibraryError: LocalizedError {
         case .invalidResponse: "The server returned an unexpected response."
         case .credentials: "The source credentials could not be accessed."
         case .musicAuthorization: "Allow Music access in Settings to connect Apple Music."
+        case .musicLibraryPending: "Apple Music hasn’t confirmed this song in your library yet. Try again in a moment."
         }
     }
 }

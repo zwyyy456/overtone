@@ -1,4 +1,5 @@
 import Foundation
+import OvertoneCore
 import GRDB
 
 struct DerivedMediaIdentity: Hashable, Sendable {
@@ -54,7 +55,8 @@ extension Library {
             guard let row = try Row.fetchOne(db, sql: """
                 SELECT st.public_uuid, st.metadata_version, st.effective_title, st.effective_artist, st.effective_album,
                        st.duration_ms, json_extract(st.provider_payload_json, '$.etag') AS etag,
-                       json_extract(st.provider_payload_json, '$.updatedAt') AS provider_update
+                       json_extract(st.provider_payload_json, '$.updatedAt') AS provider_update,
+                       json_extract(st.provider_payload_json, '$.plexRevision') AS plex_revision
                 FROM source_track st JOIN source_instance si ON si.id = st.source_instance_id
                 WHERE si.public_uuid = ? AND st.remote_namespace = ? AND st.remote_id = ?
                 """, arguments: [reference.sourceID.uuidString, reference.namespace, reference.remoteID])
@@ -66,10 +68,12 @@ extension Library {
             let version: Int = row["metadata_version"]
             let etag: String? = row["etag"]
             let providerUpdate: Int64? = row["provider_update"]
+            let plexRevision: String? = row["plex_revision"]
             let trackID: String = row["public_uuid"]
             let display = TrackSnapshot(title: title, artists: artist.isEmpty ? [] : [artist],
                                         album: album.isEmpty ? nil : album, duration: duration)
-            return (display, "\(trackID):\(version):\(etag ?? ""):\(providerUpdate ?? 0)")
+            let revision = "\(trackID):\(version):\(etag ?? ""):\(providerUpdate ?? 0)"
+            return (display, plexRevision.map { revision + ":" + $0 } ?? revision)
         }
     }
 

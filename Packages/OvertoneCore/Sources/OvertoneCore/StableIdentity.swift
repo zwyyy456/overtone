@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-extension SourceItemRef {
+public extension SourceItemRef {
     static func stableUUID(_ data: Data) -> UUID {
         var bytes = Array(SHA256.hash(data: data).prefix(16))
         bytes[6] = (bytes[6] & 0x0f) | 0x80
