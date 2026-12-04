@@ -13,6 +13,9 @@ struct OvertoneApp: App {
             ContentView(model: model)
                 .task { await model.start() }
         }
+        #if os(macOS)
+        .windowStyle(.hiddenTitleBar)
+        #endif
         .onChange(of: scenePhase, initial: true) {
             if scenePhase == .background { model.checkpointPlaybackQueue() }
             #if os(iOS)
@@ -31,6 +34,15 @@ struct OvertoneApp: App {
             if scenePhase == .active { Task { await model.refreshCloudAccount() } }
         }
         #if os(macOS)
+        Window("Now Playing", id: "now-playing") {
+            NowPlayingWindowView(model: model)
+                .toolbarBackground(.hidden, for: .windowToolbar)
+        }
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 900, height: 580)
+        .windowResizability(.contentMinSize)
+        .windowBackgroundDragBehavior(.enabled)
+
         MenuBarExtra("Overtone", systemImage: "music.note") {
             MenuBarPlayerView(model: model)
         }

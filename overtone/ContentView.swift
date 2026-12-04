@@ -3,7 +3,11 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 private enum LibraryPage: Hashable {
-    case all, favorites, source(UUID), playlist(UUID), catalog, collections(LibraryCollectionKind)
+    case all, favorites, source(UUID), playlist(UUID), collections(LibraryCollectionKind)
+}
+
+private enum SearchScope: Hashable {
+    case library, appleMusic
 }
 
 private extension LibraryCollectionKind {
@@ -11,17 +15,28 @@ private extension LibraryCollectionKind {
     var icon: String { self == .albums ? "square.stack" : "music.mic" }
 }
 
+enum PlaybackInspectorPanel: Hashable {
+    case queue, lyrics
+}
+
 struct ContentView: View {
     let model: AppModel
+    #if os(macOS)
+    @Environment(\.openWindow) private var openWindow
+    #endif
     @State private var selection: LibraryPage? = .all
     private var page: LibraryPage { selection ?? .all }
     @State private var tracks: [LibraryTrack] = []
     @State private var collections: [LibraryCollection] = []
     @State private var selectedCollection: LibraryCollection?
     @State private var search = ""
-    @State private var catalogSearch = ""
+    @State private var searchScope: SearchScope = .library
     @State private var isSearchPresented = false
+    @FocusState private var macSearchFocused: Bool
+    @State private var isLoading = false
     @State private var showsPlaybackInspector = false
+    @State private var inspectorPanel: PlaybackInspectorPanel = .queue
+    @State private var showsNowPlaying = false
     @State private var showsSources = false
     @State private var reconnectingSource: Source?
     @State private var removingSource: Source?
@@ -40,87 +55,259 @@ struct ContentView: View {
         let page: LibraryPage
         let collection: LibraryQuery.Scope?
         let term: String
+        let scope: SearchScope
         let revision: Int
         let searchRevision: Int
     }
 
+    private var hasAppleMusic: Bool {
+        model.sources.contains { $0.kind == .appleMusic && $0.isBound }
+    }
+
+    private var isCatalogSearch: Bool {
+        hasAppleMusic && searchScope == .appleMusic && !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var body: some View {
+        rootContent
+            .sheet(isPresented: $showsSources) { SourceSheet(model: model) }
+            .sheet(item: $reconnectingSource) { SourceSheet(model: model, reconnecting: $0) }
+            .confirmationDialog("Remove Source from All Devices?", isPresented: Binding(
+                get: { removingSource != nil }, set: { if !$0 { removingSource = nil } }
+            ), presenting: removingSource) { source in
+                Button("Remove Source", role: .destructive) {
+                    if page == .source(source.id) { selection = .all }
+                    Task { await model.disconnectSource(source, onAllDevices: true) }
+                }
+            }
+            .sheet(item: $editingTrack) { track in TrackEditor(model: model, track: track) }
+            .sheet(item: $statisticsTrack) { track in
+                NavigationStack {
+                    Form { PlexStatisticsView(model: model, reference: track.reference, showsStatus: true) }
+                        .formStyle(.grouped)
+                        .navigationTitle(track.display.title)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) { Button("Done") { statisticsTrack = nil } }
+                        }
+                }
+                #if os(macOS)
+                .frame(minWidth: 340, minHeight: 185)
+                #endif
+            }
+            .sheet(item: $versionTrack) { track in TrackVersionsView(model: model, track: track) }
+            .alert("New Playlist", isPresented: $showsPlaylist) {
+                TextField("Name", text: $playlistName)
+                Button("Cancel", role: .cancel) { playlistName = "" }
+                Button("Create") {
+                    let name = playlistName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    playlistName = ""
+                    if !name.isEmpty { Task { await model.createPlaylist(name) } }
+                }
+            }
+            .confirmationDialog("Delete Playlist?", isPresented: Binding(
+                get: { deletingPlaylist != nil }, set: { if !$0 { deletingPlaylist = nil } }
+            ), presenting: deletingPlaylist) { playlist in
+                Button("Delete \(playlist.title)", role: .destructive) {
+                    if page == .playlist(playlist.id) { selection = .all }
+                    Task { await model.removePlaylist(playlist.id) }
+                }
+            }
+            .alert("Overtone", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
+                Button("OK", role: .cancel) { model.error = nil }
+            } message: {
+                Text(model.error ?? "")
+            }
+            .task(id: query) {
+                await load(page)
+            }
+            .onChange(of: page) {
+                showCollection(nil)
+                searchScope = .library
+            }
+    }
+
+    @ViewBuilder private var rootContent: some View {
+        #if os(macOS)
+        HStack(spacing: 0) {
+            NavigationSplitView {
+                sidebar
+            } detail: {
+                detailView
+            }
+            if showsPlaybackInspector {
+                Divider()
+                PlaybackInspector(model: model, panel: $inspectorPanel)
+                    .frame(width: 300)
+                    .background(.regularMaterial)
+                    .ignoresSafeArea(.container, edges: .top)
+                    .transition(.move(edge: .trailing))
+            }
+        }
+        .animation(.snappy(duration: 0.22), value: showsPlaybackInspector)
+        #else
         NavigationSplitView {
             sidebar
         } detail: {
             detailView
         }
-        .sheet(isPresented: $showsSources) { SourceSheet(model: model) }
-        .sheet(item: $reconnectingSource) { SourceSheet(model: model, reconnecting: $0) }
-        .confirmationDialog("Remove Source from All Devices?", isPresented: Binding(
-            get: { removingSource != nil }, set: { if !$0 { removingSource = nil } }
-        ), presenting: removingSource) { source in
-            Button("Remove Source", role: .destructive) {
-                if page == .source(source.id) { selection = .all }
-                Task { await model.disconnectSource(source, onAllDevices: true) }
-            }
+        .inspector(isPresented: $showsPlaybackInspector) {
+            PlaybackInspector(model: model, panel: $inspectorPanel)
+                .inspectorColumnWidth(min: 260, ideal: 300, max: 380)
         }
-        .sheet(item: $editingTrack) { track in TrackEditor(model: model, track: track) }
-        .sheet(item: $statisticsTrack) { track in
-            NavigationStack {
-                Form { PlexStatisticsView(model: model, reference: track.reference, showsStatus: true) }
-                    .formStyle(.grouped)
-                    .navigationTitle(track.display.title)
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) { Button("Done") { statisticsTrack = nil } }
-                    }
-            }
-            #if os(macOS)
-            .frame(minWidth: 340, minHeight: 185)
-            #endif
+        .fullScreenCover(isPresented: $showsNowPlaying) {
+            NowPlayingDetails(model: model)
         }
-        .sheet(item: $versionTrack) { track in TrackVersionsView(model: model, track: track) }
-        .alert("New Playlist", isPresented: $showsPlaylist) {
-            TextField("Name", text: $playlistName)
-            Button("Cancel", role: .cancel) { playlistName = "" }
-            Button("Create") {
-                let name = playlistName.trimmingCharacters(in: .whitespacesAndNewlines)
-                playlistName = ""
-                if !name.isEmpty { Task { await model.createPlaylist(name) } }
-            }
-        }
-        .confirmationDialog("Delete Playlist?", isPresented: Binding(
-            get: { deletingPlaylist != nil }, set: { if !$0 { deletingPlaylist = nil } }
-        ), presenting: deletingPlaylist) { playlist in
-            Button("Delete \(playlist.title)", role: .destructive) {
-                if page == .playlist(playlist.id) { selection = .all }
-                Task { await model.removePlaylist(playlist.id) }
-            }
-        }
-        .alert("Overtone", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
-            Button("OK", role: .cancel) { model.error = nil }
-        } message: {
-            Text(model.error ?? "")
-        }
-        .task(id: query) {
-            await load(page)
-        }
-        .onChange(of: page) {
-            showCollection(nil)
-            catalogSearch = ""
-        }
+        #endif
     }
 
     private var detailView: some View {
-        library
-            .navigationTitle(title)
-            .searchable(text: $search, isPresented: $isSearchPresented, prompt: searchPrompt)
-            .onSubmit(of: .search) {
-                if page == .catalog { catalogSearch = search }
+        VStack(spacing: 0) {
+            #if os(macOS)
+            macOSHeaderBar
+            #endif
+            if hasAppleMusic && (!search.isEmpty || searchScope == .appleMusic) {
+                HStack {
+                    Picker("Search Scope", selection: $searchScope) {
+                        Text("Library").tag(SearchScope.library)
+                        Text("Apple Music").tag(SearchScope.appleMusic)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(maxWidth: 260)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                Divider()
             }
-            .toolbar { detailToolbar }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if model.playback.current != nil { PlayerBar(model: model) }
+            library
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        #if !os(macOS)
+        .navigationTitle(title)
+        .searchable(text: $search, isPresented: $isSearchPresented, prompt: searchPrompt)
+        .toolbar { detailToolbar }
+        #endif
+        .onChange(of: search) {
+            if search.isEmpty && searchScope == .appleMusic {
+                searchScope = .library
             }
-            .inspector(isPresented: $showsPlaybackInspector) {
-                PlaybackInspector(model: model)
-                    .inspectorColumnWidth(min: 260, ideal: 310, max: 420)
+        }
+        .background {
+            #if os(macOS)
+            Button("") { macSearchFocused = true }
+                .keyboardShortcut("k")
+                .hidden()
+            #endif
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if model.playback.current != nil {
+                PlayerBar(
+                    model: model,
+                    showsInspector: $showsPlaybackInspector,
+                    inspectorPanel: $inspectorPanel,
+                    showsNowPlaying: $showsNowPlaying
+                )
             }
+        }
+    }
+
+    #if os(macOS)
+    private var macOSHeaderBar: some View {
+        HStack(spacing: 12) {
+            if case let .collections(kind) = page, selectedCollection != nil {
+                Button {
+                    showCollection(nil)
+                } label: {
+                    Image(systemName: "chevron.backward")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+                .overtoneGlass(in: Circle())
+                .accessibilityLabel(kind.title)
+            }
+
+            Text(title)
+                .font(.title3.weight(.bold))
+                .lineLimit(1)
+
+            Spacer(minLength: 12)
+
+            if case let .source(id) = page,
+               let source = model.sources.first(where: { $0.id == id }),
+               model.scanning == source.id {
+                Button("Cancel Scan", systemImage: "xmark.circle") { model.cancelScan() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+
+            Menu {
+                moreMenuItems
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Circle())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .overtoneGlass(in: Circle())
+            .help("More Actions")
+
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                TextField(searchPrompt, text: $search)
+                    .textFieldStyle(.plain)
+                    .focused($macSearchFocused)
+                if !search.isEmpty {
+                    Button {
+                        search = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Clear Search")
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(width: 240, height: 32)
+            .overtoneGlass(in: Capsule())
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, 10)
+        .padding(.bottom, 10)
+    }
+    #endif
+
+    @ViewBuilder private var moreMenuItems: some View {
+        if case let .source(id) = page, let source = model.sources.first(where: { $0.id == id }) {
+            sourceMenuItems(source)
+            Divider()
+        }
+        if model.hasCloudLibrary {
+            Menu("Library Space", systemImage: "icloud") {
+                Button("Open iCloud Library") { Task { await model.refreshCloudAccount(interactive: true) } }
+                if model.isUsingCloudLibrary {
+                    Button("Open Local Library") { Task { await model.openLocalLibrary() } }
+                }
+            }
+            Divider()
+        }
+        #if os(macOS)
+        Button("Now Playing Window", systemImage: "pip.enter") {
+            openWindow(id: "now-playing")
+        }
+        Divider()
+        #endif
+        Button("Add Source…", systemImage: "plus") { showsSources = true }
+        Button("New Playlist…", systemImage: "music.note.list") { showsPlaylist = true }
     }
 
     @ToolbarContentBuilder private var detailToolbar: some ToolbarContent {
@@ -130,26 +317,18 @@ struct ContentView: View {
             }
         }
         ToolbarItemGroup(placement: .primaryAction) {
-            if case let .source(id) = page, let source = model.sources.first(where: { $0.id == id }) {
-                sourceControls(source)
+            if case let .source(id) = page,
+               let source = model.sources.first(where: { $0.id == id }),
+               model.scanning == source.id {
+                Button("Cancel Scan", systemImage: "xmark.circle") { model.cancelScan() }
             }
-            if model.hasCloudLibrary {
-                Menu("Library Space", systemImage: "icloud") {
-                    Button("Open iCloud Library") { Task { await model.refreshCloudAccount(interactive: true) } }
-                    if model.isUsingCloudLibrary {
-                        Button("Open Local Library") { Task { await model.openLocalLibrary() } }
-                    }
-                }
+            Menu {
+                moreMenuItems
+            } label: {
+                Label("More", systemImage: "ellipsis")
             }
-            Button("Queue and Lyrics", systemImage: "sidebar.trailing") {
-                withAnimation(.snappy) { showsPlaybackInspector.toggle() }
-            }
-            .help("Toggle Queue and Lyrics")
-            #if os(macOS)
-            Button("Focus Search", systemImage: "magnifyingglass") { isSearchPresented = true }
-                .keyboardShortcut("k")
-                .help("Search Library (⌘K)")
-            #endif
+            .menuIndicator(.hidden)
+            .help("More Actions")
         }
     }
 
@@ -160,9 +339,6 @@ struct ContentView: View {
                 destination(.collections(.albums), "Albums", "square.stack")
                 destination(.collections(.artists), "Artists", "music.mic")
                 destination(.favorites, "Favorites", "heart")
-                if model.sources.contains(where: { $0.kind == .appleMusic && $0.isBound }) {
-                    destination(.catalog, "Apple Music Catalog", "magnifyingglass")
-                }
             }
             Section {
                 ForEach(model.sources) { source in
@@ -232,7 +408,7 @@ struct ContentView: View {
         #endif
     }
 
-    @ViewBuilder private func sourceControls(_ source: Source) -> some View {
+    @ViewBuilder private func sourceMenuItems(_ source: Source) -> some View {
         if model.scanning == source.id {
             Button("Cancel Scan", systemImage: "xmark.circle") { model.cancelScan() }
         } else {
@@ -242,43 +418,47 @@ struct ContentView: View {
             } else {
                 Button("Connect on This Device", systemImage: "link") { reconnectingSource = source }
             }
-            Menu("Source Options", systemImage: "ellipsis.circle") {
-                if source.isBound, source.kind == .webDAV {
-                    Picker("Scan Metadata", selection: Binding(get: { source.tagMode }, set: { mode in
-                        Task { await model.setWebDAVTagMode(mode, for: source) }
-                    })) { WebDAVTagPickerOptions() }
-                }
-                if source.isBound, source.kind == .plex {
-                    Toggle("Prefer MP3 Transcoding", isOn: Binding(get: { source.prefersPlexMP3 }, set: { enabled in
-                        Task { await model.setPlexMP3(enabled, for: source) }
-                    }))
-                }
-                if source.isBound {
-                    Button("Disconnect This Device", systemImage: "link.badge.plus") {
-                        Task { await model.disconnectSource(source, onAllDevices: false) }
-                    }
-                }
-                Button("Remove from All Devices", systemImage: "trash", role: .destructive) { removingSource = source }
+            if source.isBound, source.kind == .webDAV {
+                Picker("Scan Metadata", selection: Binding(get: { source.tagMode }, set: { mode in
+                    Task { await model.setWebDAVTagMode(mode, for: source) }
+                })) { WebDAVTagPickerOptions() }
             }
+            if source.isBound, source.kind == .plex {
+                Toggle("Prefer MP3 Transcoding", isOn: Binding(get: { source.prefersPlexMP3 }, set: { enabled in
+                    Task { await model.setPlexMP3(enabled, for: source) }
+                }))
+            }
+            if source.isBound {
+                Button("Disconnect This Device", systemImage: "link.badge.plus") {
+                    Task { await model.disconnectSource(source, onAllDevices: false) }
+                }
+            }
+            Button("Remove from All Devices", systemImage: "trash", role: .destructive) { removingSource = source }
         }
     }
 
     @ViewBuilder private var library: some View {
-        if case let .collections(kind) = page, selectedCollection == nil {
+        if !isCatalogSearch, case let .collections(kind) = page, selectedCollection == nil {
             collectionGrid(kind)
+        } else if isLoading && tracks.isEmpty {
+            ProgressView(isCatalogSearch ? "Searching Apple Music…" : "Loading…")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if tracks.isEmpty {
             ContentUnavailableView {
-                Label(emptyStateTitle, systemImage: page == .catalog ? "magnifyingglass" : "music.note.list")
+                Label(emptyStateTitle, systemImage: isCatalogSearch ? "magnifyingglass" : "music.note.list")
             } description: {
                 if model.sources.isEmpty {
                     Text("Add a local folder, WebDAV server, Plex library, or Apple Music to build your library.")
-                } else if page == .catalog && catalogSearch.isEmpty {
-                    Text("Type a song, artist, or album in the search bar and press Return.")
                 }
             } actions: {
                 if model.sources.isEmpty {
                     Button("Add Source") { showsSources = true }
                         .buttonStyle(.borderedProminent)
+                } else if hasAppleMusic && !search.isEmpty && searchScope == .library {
+                    Button("Search Apple Music", systemImage: "magnifyingglass") {
+                        searchScope = .appleMusic
+                    }
+                    .buttonStyle(.borderedProminent)
                 }
             }
         } else {
@@ -301,8 +481,7 @@ struct ContentView: View {
     }
 
     private var emptyStateTitle: String {
-        if page == .catalog && catalogSearch.isEmpty { return "Search Apple Music Catalog" }
-        return search.isEmpty ? "No Songs" : "No Results"
+        search.isEmpty ? "No Songs" : "No Results"
     }
 
     private func trackRow(_ track: LibraryTrack) -> some View {
@@ -315,7 +494,7 @@ struct ContentView: View {
             Button { play(track) } label: {
                 HStack(spacing: 12) {
                     ZStack {
-                        TrackCover(model: model, reference: track.reference, points: 42)
+                        TrackCover(model: model, reference: track.reference, points: 42, loadFromProvider: true)
                         if isCurrent || isHovered {
                             RoundedRectangle(cornerRadius: 6, style: .continuous)
                                 .fill(.black.opacity(0.45))
@@ -613,9 +792,9 @@ struct ContentView: View {
     }
 
     private var searchPrompt: String {
-        if page == .catalog { return "Search Apple Music" }
+        if searchScope == .appleMusic { return "Search Apple Music" }
         if case let .collections(kind) = page, selectedCollection == nil { return "Search \(kind.title)" }
-        return "Search songs, artists, albums or pinyin"
+        return hasAppleMusic ? "Search library or Apple Music" : "Search songs, artists, albums or pinyin"
     }
 
     private func showCollection(_ collection: LibraryCollection?) {
@@ -633,10 +812,10 @@ struct ContentView: View {
     }
 
     private var title: String {
-        switch page {
+        if isCatalogSearch { return "Apple Music" }
+        return switch page {
         case .all: "Songs"
         case .favorites: "Favorites"
-        case .catalog: "Apple Music Catalog"
         case let .source(id): model.sources.first { $0.id == id }?.name ?? "Source"
         case let .playlist(id): model.playlists.first { $0.id == id }?.title ?? "Playlist"
         case let .collections(kind): selectedCollection?.title ?? kind.title
@@ -644,8 +823,9 @@ struct ContentView: View {
     }
 
     private var query: Query {
-        Query(page: page, collection: selectedCollection?.scope, term: page == .catalog ? catalogSearch : search, revision: model.revision,
-              searchRevision: page != .catalog && !search.isEmpty ? model.searchRevision : 0)
+        Query(page: page, collection: selectedCollection?.scope, term: search, scope: searchScope,
+              revision: isCatalogSearch ? 0 : model.revision,
+              searchRevision: !isCatalogSearch && !search.isEmpty ? model.searchRevision : 0)
     }
 
     private func load(_ page: LibraryPage, offset: Int = 0) async {
@@ -653,8 +833,24 @@ struct ContentView: View {
         if offset > 0 {
             guard !loadingMore else { return }
             loadingMore = true
+        } else {
+            isLoading = true
+            if isCatalogSearch { tracks = [] }
         }
-        defer { if offset > 0 { loadingMore = false } }
+        defer {
+            if offset > 0 { loadingMore = false }
+            else if query == self.query { isLoading = false }
+        }
+        if isCatalogSearch {
+            let trimmed = search.trimmingCharacters(in: .whitespacesAndNewlines)
+            try? await Task.sleep(for: .milliseconds(320))
+            guard !Task.isCancelled, query == self.query else { return }
+            let result = trimmed.isEmpty ? [] : await model.catalog(trimmed)
+            guard !Task.isCancelled, query == self.query else { return }
+            tracks = result
+            hasMoreSongs = false
+            return
+        }
         if case let .collections(kind) = page, selectedCollection == nil {
             let result = await model.collections(kind, search: search, offset: offset)
             guard !Task.isCancelled, query == self.query else { return }
@@ -664,8 +860,6 @@ struct ContentView: View {
         }
         let result: [LibraryTrack]
         switch page {
-        case .catalog:
-            result = catalogSearch.isEmpty ? [] : await model.catalog(catalogSearch)
         case let .playlist(id):
             result = await model.tracks(LibraryQuery(scope: .playlist(id)))
         case let .source(id):
@@ -680,7 +874,7 @@ struct ContentView: View {
         guard !Task.isCancelled, query == self.query else { return }
         if offset == 0 { tracks = result } else { tracks += result }
         switch page {
-        case .catalog, .playlist: hasMoreSongs = false
+        case .playlist: hasMoreSongs = false
         default: hasMoreSongs = result.count == Library.pageSize
         }
     }
@@ -773,16 +967,19 @@ private struct TrackVersionsView: View {
 
 struct PlayerBar: View {
     let model: AppModel
+    @Binding var showsInspector: Bool
+    @Binding var inspectorPanel: PlaybackInspectorPanel
+    @Binding var showsNowPlaying: Bool
     private var player: PlaybackCoordinator { model.playback }
     @Environment(\.dynamicTypeSize) private var typeSize
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
-    @State private var showsDetails = false
-    @State private var showsNowPlaying = false
-    @State private var showsSignalPath = false
+    #if os(macOS)
+    @Environment(\.openWindow) private var openWindow
+    #endif
+    @State private var showsVolumeSettings = false
     @State private var showsError = false
-    @State private var waveform: TrackWaveform?
 
     private var compact: Bool {
         #if os(iOS)
@@ -792,41 +989,45 @@ struct PlayerBar: View {
         #endif
     }
 
-    private var currentSource: Source? {
-        guard let entry = player.current else { return nil }
-        return model.sources.first { $0.id == entry.reference.sourceID }
-    }
-
     var body: some View {
         Group {
             if compact {
                 compactBar
+                    .overtoneGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous))
             } else {
-                regularBar
+                appleMusicCapsuleBar
+                    .overtoneGlass(in: Capsule())
             }
         }
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
-        }
-        .shadow(color: .black.opacity(0.10), radius: 14, y: 6)
-        .padding(.horizontal, compact ? 12 : 16)
-        .padding(.bottom, compact ? 8 : 12)
-        .sheet(isPresented: $showsNowPlaying) { NowPlayingDetails(model: model) }
-        .popover(isPresented: $showsDetails) { PlaybackSettings(player: player) }
-        .task(id: player.current?.id, priority: .utility) {
-            waveform = nil
-            guard let entry = player.current else { return }
-            let result = try? await model.waveform(for: entry)
-            if !Task.isCancelled { waveform = result }
-        }
+        .shadow(color: .black.opacity(0.12), radius: 16, y: 6)
+        .padding(.horizontal, compact ? 12 : 20)
+        .padding(.bottom, compact ? 8 : 14)
     }
 
     private var compactBar: some View {
         HStack(spacing: 10) {
-            trackSummary
-                .frame(maxWidth: .infinity, alignment: .leading)
+            Button { showsNowPlaying = true } label: {
+                HStack(spacing: 10) {
+                    if let entry = player.current {
+                        TrackCover(model: model, reference: entry.reference, points: 40, loadFromProvider: true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(entry.display.title)
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                            if !entry.display.artists.isEmpty {
+                                Text(entry.display.artists.joined(separator: ", "))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
             if player.error != nil {
                 errorButton
             }
@@ -852,95 +1053,171 @@ struct PlayerBar: View {
         .padding(.vertical, 8)
     }
 
-    private var regularBar: some View {
-        HStack(spacing: 16) {
-            trackSummary
-                .frame(minWidth: 160, idealWidth: 210, maxWidth: 230, alignment: .leading)
-
-            VStack(spacing: 5) {
-                HStack(spacing: 20) {
-                    Button(action: player.toggleShuffle) {
-                        Image(systemName: "shuffle")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(player.shuffle ? Color.accentColor : Color.secondary)
-                    }
-                    .accessibilityLabel("Shuffle")
-
-                    Button(action: player.previous) {
-                        Image(systemName: "backward.fill")
-                            .font(.body)
-                    }
-                    .accessibilityLabel("Previous")
-
-                    Button(action: player.toggle) {
-                        Image(systemName: player.intent == .play ? "pause.circle.fill" : "play.circle.fill")
-                            .font(.title2)
-                            .foregroundStyle(.primary)
-                    }
-                    .accessibilityLabel(player.intent == .play ? "Pause" : "Play")
-
-                    Button(action: player.next) {
-                        Image(systemName: "forward.fill")
-                            .font(.body)
-                    }
-                    .accessibilityLabel("Next")
-
-                    Button(action: cycleRepeatMode) {
-                        Image(systemName: repeatIcon)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(player.repeatMode == .off ? Color.secondary : Color.accentColor)
-                    }
-                    .accessibilityLabel("Repeat \(player.repeatMode.rawValue)")
+    // Apple Music-inspired floating capsule bar:
+    // [ Shuffle  Prev  Play/Pause  Next  Repeat | Artwork + Track + Hairline Scrubber | Lyrics  Queue  Volume ]
+    private var appleMusicCapsuleBar: some View {
+        HStack(spacing: 14) {
+            // Left: Transport Controls (larger, generous touch/click targets)
+            HStack(spacing: 12) {
+                Button(action: player.toggleShuffle) {
+                    Image(systemName: "shuffle")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(player.shuffle ? Color.accentColor : Color.secondary)
+                        .frame(width: 28, height: 28)
+                        .background(player.shuffle ? Color.accentColor.opacity(0.14) : .clear, in: Circle())
                 }
-                .buttonStyle(.plain)
+                .accessibilityLabel("Shuffle")
+                .help("Shuffle")
 
-                PlaybackScrubber(player: player, waveform: waveform, barHeight: 18)
+                Button(action: player.previous) {
+                    Image(systemName: "backward.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 30, height: 30)
+                }
+                .accessibilityLabel("Previous")
+
+                Button(action: player.toggle) {
+                    Image(systemName: player.intent == .play ? "pause.fill" : "play.fill")
+                        .font(.system(size: 19, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 34, height: 34)
+                }
+                .accessibilityLabel(player.intent == .play ? "Pause" : "Play")
+
+                Button(action: player.next) {
+                    Image(systemName: "forward.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 30, height: 30)
+                }
+                .accessibilityLabel("Next")
+
+                Button(action: cycleRepeatMode) {
+                    Image(systemName: repeatIcon)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(player.repeatMode == .off ? Color.secondary : Color.accentColor)
+                        .frame(width: 28, height: 28)
+                        .background(player.repeatMode == .off ? .clear : Color.accentColor.opacity(0.14), in: Circle())
+                }
+                .accessibilityLabel("Repeat \(player.repeatMode.rawValue)")
+                .help("Repeat")
             }
-            .frame(maxWidth: 440)
+            .buttonStyle(.plain)
 
-            HStack(spacing: 10) {
-                if player.phase == .buffering || player.phase == .preparing || player.phase == .resolving {
-                    ProgressView()
-                        .controlSize(.small)
-                        .accessibilityLabel("Preparing Audio")
-                }
-
-                if player.error != nil {
-                    errorButton
-                }
-
-                if let source = currentSource {
-                    Button { showsSignalPath.toggle() } label: {
-                        SourceBadgePill(kind: source.kind, text: conciseBadge(source: source))
+            // Center: Clickable Artwork + Title/Artist + Integrated Hairline Scrubber
+            if let entry = player.current {
+                HStack(spacing: 10) {
+                    Button { openNowPlaying() } label: {
+                        TrackCover(model: model, reference: entry.reference, points: 40, loadFromProvider: true)
+                            .shadow(color: .black.opacity(0.12), radius: 3, y: 1)
                     }
                     .buttonStyle(.plain)
-                    .popover(isPresented: $showsSignalPath) {
-                        SignalPathPopover(sourceName: source.name, sourceKind: source.kind, format: player.format)
+                    .help("Open Now Playing Window")
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Button { openNowPlaying() } label: {
+                            HStack(spacing: 6) {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(entry.display.title)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    let subtitle = [
+                                        entry.display.artists.joined(separator: ", "),
+                                        entry.display.album ?? ""
+                                    ].filter { !$0.isEmpty }.joined(separator: " — ")
+                                    if !subtitle.isEmpty {
+                                        Text(subtitle)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                Spacer(minLength: 4)
+                                if player.phase == .buffering || player.phase == .preparing || player.phase == .resolving {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                        .accessibilityLabel("Preparing Audio")
+                                }
+                                if player.error != nil {
+                                    errorButton
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityHint("Opens Now Playing")
+
+                        PlaybackScrubber(
+                            player: player,
+                            waveform: nil,
+                            showsTimeLabels: false,
+                            hairlineHeight: 3
+                        )
                     }
                 }
-
-                Button { showsDetails.toggle() } label: {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Playback Settings")
-                .help("Playback Settings")
-
-                Button { showsNowPlaying = true } label: {
-                    Image(systemName: "arrow.up.left.and.arrow.down.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Open Now Playing")
-                .help("Expand Now Playing")
+                .frame(minWidth: 120, maxWidth: 320)
+                .layoutPriority(1)
             }
-            .frame(minWidth: 140, idealWidth: 200, maxWidth: 230, alignment: .trailing)
+
+            // Right: Lyrics, Queue (controls right Inspector) & Volume/Audio Settings
+            HStack(spacing: 8) {
+                Button { toggleInspector(.lyrics) } label: {
+                    let active = showsInspector && inspectorPanel == .lyrics
+                    Image(systemName: active ? "quote.bubble.fill" : "quote.bubble")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(active ? Color.accentColor : Color.primary.opacity(0.85))
+                        .frame(width: 34, height: 34)
+                        .background(active ? Color.accentColor.opacity(0.14) : .clear, in: Circle())
+                }
+                .accessibilityLabel("Lyrics")
+                .help("Toggle Lyrics Sidebar")
+
+                Button { toggleInspector(.queue) } label: {
+                    let active = showsInspector && inspectorPanel == .queue
+                    Image(systemName: "list.bullet")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(active ? Color.accentColor : Color.primary.opacity(0.85))
+                        .frame(width: 34, height: 34)
+                        .background(active ? Color.accentColor.opacity(0.14) : .clear, in: Circle())
+                }
+                .accessibilityLabel("Up Next Queue")
+                .help("Toggle Queue Sidebar")
+
+                Button { showsVolumeSettings.toggle() } label: {
+                    Image(systemName: "speaker.wave.2.fill")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(.primary.opacity(0.85))
+                        .frame(width: 34, height: 34)
+                }
+                .accessibilityLabel("Volume and Audio Settings")
+                .help("Volume & Audio Settings")
+                .popover(isPresented: $showsVolumeSettings) { PlaybackSettings(player: player) }
+            }
+            .buttonStyle(.plain)
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.vertical, 8)
+    }
+
+    private func openNowPlaying() {
+        #if os(macOS)
+        openWindow(id: "now-playing")
+        #else
+        showsNowPlaying = true
+        #endif
+    }
+
+    private func toggleInspector(_ target: PlaybackInspectorPanel) {
+        withAnimation(.snappy(duration: 0.22)) {
+            if showsInspector && inspectorPanel == target {
+                showsInspector = false
+            } else {
+                inspectorPanel = target
+                showsInspector = true
+            }
+        }
     }
 
     private var errorButton: some View {
@@ -975,59 +1252,14 @@ struct PlayerBar: View {
         case .one: player.repeatMode = .off
         }
     }
-
-    private func conciseBadge(source: Source) -> String {
-        if let format = player.format, !format.isEmpty {
-            return format.components(separatedBy: " · ").first ?? source.name
-        }
-        return source.name
-    }
-
-    @ViewBuilder private var trackSummary: some View {
-        if let entry = player.current {
-            Button { showsNowPlaying = true } label: {
-                HStack(spacing: 10) {
-                    TrackCover(model: model, reference: entry.reference, points: 44)
-                        .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(entry.display.title)
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
-                        if !entry.display.artists.isEmpty {
-                            Text(entry.display.artists.joined(separator: ", "))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-                    Spacer(minLength: 0)
-                }
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityHint("Opens Now Playing")
-        } else {
-            Text("No Song Playing").font(.headline)
-        }
-    }
 }
 
 private struct PlaybackInspector: View {
-    private enum Panel { case queue, lyrics }
-    @State private var panel: Panel = .queue
     let model: AppModel
+    @Binding var panel: PlaybackInspectorPanel
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("Playback Panel", selection: $panel) {
-                Text("Queue").tag(Panel.queue)
-                Text("Lyrics").tag(Panel.lyrics)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .padding(12)
-            Divider()
             switch panel {
             case .queue:
                 QueueView(model: model, player: model.playback)
@@ -1047,70 +1279,133 @@ private struct PlaybackInspector: View {
 private struct QueueView: View {
     let model: AppModel
     @Bindable var player: PlaybackCoordinator
+    @State private var hoveredID: UUID?
 
     var body: some View {
         VStack(spacing: 0) {
+            // Apple Music-style solid pill toggles
             HStack(spacing: 10) {
                 Button(action: player.toggleShuffle) {
-                    Label("Shuffle", systemImage: "shuffle")
-                        .font(.caption.weight(.medium))
+                    Image(systemName: "shuffle")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(player.shuffle ? Color.white : Color.primary)
                         .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .tint(player.shuffle ? Color.accentColor : .secondary)
-
-                Menu {
-                    ForEach(PlaybackCoordinator.Repeat.allCases, id: \.self) { mode in
-                        Button {
-                            player.repeatMode = mode
-                        } label: {
-                            Label(mode.rawValue.capitalized, systemImage: player.repeatMode == mode ? "checkmark" : "")
-                        }
-                    }
-                } label: {
-                    Label("Repeat: \(player.repeatMode.rawValue.capitalized)", systemImage: player.repeatMode == .one ? "repeat.1" : "repeat")
-                        .font(.caption.weight(.medium))
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .tint(player.repeatMode == .off ? .secondary : Color.accentColor)
-            }
-            .padding(12)
-
-            Divider()
-
-            List(player.queue) { entry in
-                let isCurrent = player.current?.id == entry.id
-                Button { player.select(entry) } label: {
-                    HStack(spacing: 10) {
-                        TrackCover(model: model, reference: entry.reference, points: 34)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(entry.display.title)
-                                .font(.subheadline.weight(isCurrent ? .semibold : .regular))
-                                .foregroundStyle(isCurrent ? Color.accentColor : Color.primary)
-                                .lineLimit(1)
-                            if !entry.display.artists.isEmpty {
-                                Text(entry.display.artists.joined(separator: ", "))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                        }
-                        Spacer(minLength: 4)
-                        if isCurrent {
-                            Image(systemName: "waveform")
-                                .font(.caption)
-                                .foregroundStyle(Color.accentColor)
-                        }
-                    }
-                    .contentShape(Rectangle())
+                        .frame(height: 32)
+                        .background(
+                            Capsule().fill(player.shuffle ? Color.primary : Color.primary.opacity(0.08))
+                        )
                 }
                 .buttonStyle(.plain)
-                .accessibilityAddTraits(isCurrent ? .isSelected : [])
+                .accessibilityLabel("Shuffle")
+                .help("Shuffle")
+
+                Button {
+                    switch player.repeatMode {
+                    case .off: player.repeatMode = .all
+                    case .all: player.repeatMode = .one
+                    case .one: player.repeatMode = .off
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: player.repeatMode == .one ? "repeat.1" : "repeat")
+                            .font(.subheadline.weight(.semibold))
+                        if player.repeatMode != .off {
+                            Text(player.repeatMode.rawValue.capitalized)
+                                .font(.caption.weight(.semibold))
+                        }
+                    }
+                    .foregroundStyle(player.repeatMode == .off ? Color.primary : Color.white)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 32)
+                    .background(
+                        Capsule().fill(player.repeatMode == .off ? Color.primary.opacity(0.08) : Color.primary)
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Repeat \(player.repeatMode.rawValue)")
+                .help("Repeat: \(player.repeatMode.rawValue.capitalized)")
             }
-            .listStyle(.plain)
-            .overlay {
-                if player.queue.isEmpty { ContentUnavailableView("Queue Is Empty", systemImage: "list.bullet") }
+            .padding(.horizontal, 14)
+            .padding(.top, 12)
+            .padding(.bottom, 12)
+
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Up Next")
+                        .font(.headline)
+                    if !player.queue.isEmpty {
+                        Text("\(player.queue.count) Songs")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                if !player.queue.isEmpty {
+                    Button("Clear") { player.stop() }
+                        .buttonStyle(.plain)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 10)
+
+            Divider()
+                .padding(.horizontal, 14)
+
+            if player.queue.isEmpty {
+                ContentUnavailableView("Queue Is Empty", systemImage: "list.bullet")
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 2) {
+                        ForEach(player.queue) { entry in
+                            let isCurrent = player.current?.id == entry.id
+                            let isHovered = hoveredID == entry.id
+                            Button { player.select(entry) } label: {
+                                HStack(spacing: 10) {
+                                    TrackCover(model: model, reference: entry.reference, points: 40, loadFromProvider: true)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(entry.display.title)
+                                            .font(.subheadline.weight(isCurrent ? .semibold : .regular))
+                                            .foregroundStyle(isCurrent ? Color.accentColor : Color.primary)
+                                            .lineLimit(1)
+                                        let subtitle = [
+                                            entry.display.artists.joined(separator: ", "),
+                                            entry.display.album ?? ""
+                                        ].filter { !$0.isEmpty }.joined(separator: " — ")
+                                        if !subtitle.isEmpty {
+                                            Text(subtitle)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    Spacer(minLength: 4)
+                                    if isCurrent {
+                                        Image(systemName: "waveform")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(isCurrent ? Color.accentColor.opacity(0.08) : (isHovered ? Color.primary.opacity(0.05) : .clear))
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(isCurrent ? .isSelected : [])
+                            #if os(macOS)
+                            .onHover { hoveredID = $0 ? entry.id : nil }
+                            #endif
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 8)
+                }
+                .scrollIndicators(.hidden)
             }
         }
     }

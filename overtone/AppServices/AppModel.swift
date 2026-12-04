@@ -19,6 +19,8 @@ final class AppModel {
     private let lyricService = LyricsService()
     private let lyricRequests = MediaRequests<TrackLyrics>()
     private let artworkRequests = MediaRequests<TrackArtwork?>()
+    @ObservationIgnored private var appleMusicArtworkCache: [SourceItemRef: MusicKit.Artwork] = [:]
+    @ObservationIgnored private var appleMusicArtworkMisses: Set<SourceItemRef> = []
     private let waveformRequests = MediaRequests<TrackWaveform?>()
     @ObservationIgnored private lazy var artworkStore = ArtworkStore(directory: directory.appending(path: "Artwork"))
     private(set) var artworkRevision = 0
@@ -206,13 +208,23 @@ final class AppModel {
     func collections(_ kind: LibraryCollectionKind, search: String, offset: Int) async -> [LibraryCollection] {
         do { return try await library?.collections(kind, search: search, offset: offset) ?? [] }
         catch is CancellationError { return [] }
-        catch { self.error = safeDescription(error); return [] }
+        catch let urlError as URLError where urlError.code == .cancelled { return [] }
+        catch let nsError as NSError where nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return [] }
+        catch {
+            if !Task.isCancelled { self.error = safeDescription(error) }
+            return []
+        }
     }
 
     func versions(of track: LibraryTrack) async -> [Library.TrackVersion] {
         do { return try await library?.versions(of: track) ?? [] }
         catch is CancellationError { return [] }
-        catch { self.error = safeDescription(error); return [] }
+        catch let urlError as URLError where urlError.code == .cancelled { return [] }
+        catch let nsError as NSError where nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return [] }
+        catch {
+            if !Task.isCancelled { self.error = safeDescription(error) }
+            return []
+        }
     }
 
     func setVersionGrouping(_ version: Library.TrackVersion, with track: LibraryTrack, grouped: Bool) async {
@@ -229,7 +241,12 @@ final class AppModel {
             return try await library.applyingCatalogPreferences(to: results, sourceID: source.id)
         }
         catch is CancellationError { return [] }
-        catch { self.error = safeDescription(error); return [] }
+        catch let urlError as URLError where urlError.code == .cancelled { return [] }
+        catch let nsError as NSError where nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return [] }
+        catch {
+            if !Task.isCancelled { self.error = safeDescription(error) }
+            return []
+        }
     }
 
     func addToMusicLibrary(_ reference: SourceItemRef) async {
@@ -722,6 +739,20 @@ final class AppModel {
               source.kind == .local || source.kind == .webDAV,
               let indexed = try? await library?.displayVersion(for: reference) else { return false }
         return CoverArtService.canLookup(indexed.display)
+    }
+
+    func appleMusicArtwork(for reference: SourceItemRef) async -> MusicKit.Artwork? {
+        guard let source = sources.first(where: { $0.id == reference.sourceID }),
+              source.kind == .appleMusic, source.isBound else { return nil }
+        if let cached = appleMusicArtworkCache[reference] { return cached }
+        if appleMusicArtworkMisses.contains(reference) { return nil }
+        let descriptor = MusicKitItemDescriptor(reference: reference, musicItemID: reference.remoteID)
+        if let artwork = try? await AppleMusicSource.song(descriptor).artwork {
+            appleMusicArtworkCache[reference] = artwork
+            return artwork
+        }
+        appleMusicArtworkMisses.insert(reference)
+        return nil
     }
 
     func artwork(for reference: SourceItemRef, pixels: Int, loadFromProvider: Bool,

@@ -68,6 +68,25 @@ extension SourceKind {
     }
 }
 
+extension View {
+    @ViewBuilder
+    func overtoneGlass<S: InsettableShape>(in shape: S, interactive: Bool = true) -> some View {
+        if #available(macOS 26.0, iOS 26.0, *) {
+            if interactive {
+                self.glassEffect(.regular.interactive(), in: shape)
+            } else {
+                self.glassEffect(.regular, in: shape)
+            }
+        } else {
+            self
+                .background(.ultraThinMaterial, in: shape)
+                .overlay {
+                    shape.strokeBorder(.white.opacity(0.18), lineWidth: 0.5)
+                }
+        }
+    }
+}
+
 struct SourceBadgePill: View {
     let kind: SourceKind?
     let text: String
