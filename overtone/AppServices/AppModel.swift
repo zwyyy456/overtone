@@ -21,6 +21,8 @@ final class AppModel {
     private let artworkRequests = MediaRequests<TrackArtwork?>()
     @ObservationIgnored private var appleMusicArtworkCache: [SourceItemRef: MusicKit.Artwork] = [:]
     @ObservationIgnored private var appleMusicArtworkMisses: Set<SourceItemRef> = []
+    @ObservationIgnored private var appleMusicArtistArtworkCache: [LibraryQuery.Scope: MusicKit.Artwork] = [:]
+    @ObservationIgnored private var appleMusicArtistArtworkMisses: Set<LibraryQuery.Scope> = []
     private let waveformRequests = MediaRequests<TrackWaveform?>()
     @ObservationIgnored private lazy var artworkStore = ArtworkStore(directory: directory.appending(path: "Artwork"))
     private(set) var artworkRevision = 0
@@ -348,6 +350,8 @@ final class AppModel {
         let authorization = await MusicAuthorization.request()
         try Task.checkCancellation()
         guard authorization == .authorized else { throw LibraryError.musicAuthorization }
+        appleMusicArtworkMisses.removeAll()
+        appleMusicArtistArtworkMisses.removeAll()
         let source = reconnect ?? sources.first { $0.kind == .appleMusic }
             ?? Source(id: UUID(), kind: .appleMusic, name: "Apple Music")
         try await add(source)
@@ -747,11 +751,39 @@ final class AppModel {
         if let cached = appleMusicArtworkCache[reference] { return cached }
         if appleMusicArtworkMisses.contains(reference) { return nil }
         let descriptor = MusicKitItemDescriptor(reference: reference, musicItemID: reference.remoteID)
-        if let artwork = try? await AppleMusicSource.song(descriptor).artwork {
-            appleMusicArtworkCache[reference] = artwork
-            return artwork
+        do {
+            if let artwork = try await AppleMusicSource.song(descriptor).artwork {
+                appleMusicArtworkCache[reference] = artwork
+                return artwork
+            }
+            if !Task.isCancelled {
+                appleMusicArtworkMisses.insert(reference)
+            }
+        } catch {
+            if !Task.isCancelled, case PlaybackFailure.unavailable = error {
+                appleMusicArtworkMisses.insert(reference)
+            }
         }
-        appleMusicArtworkMisses.insert(reference)
+        return nil
+    }
+
+    func appleMusicArtistArtwork(for scope: LibraryQuery.Scope, named name: String,
+                                 representativeTrack: SourceItemRef) async -> MusicKit.Artwork? {
+        guard let source = sources.first(where: { $0.id == representativeTrack.sourceID }),
+              source.kind == .appleMusic, source.isBound else { return nil }
+        if let cached = appleMusicArtistArtworkCache[scope] { return cached }
+        if appleMusicArtistArtworkMisses.contains(scope) { return nil }
+        do {
+            if let artwork = try await AppleMusicSource.artistArtwork(named: name, representativeTrack: representativeTrack) {
+                appleMusicArtistArtworkCache[scope] = artwork
+                return artwork
+            }
+            if !Task.isCancelled {
+                appleMusicArtistArtworkMisses.insert(scope)
+            }
+        } catch {
+            // Do not cache cancellations or transient network failures as misses.
+        }
         return nil
     }
 

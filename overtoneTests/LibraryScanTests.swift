@@ -73,6 +73,7 @@ struct LibraryScanTests {
         #expect(artists.count == 3)
 
         let plexAlbum = try #require(albums.first { $0.scope == .album(sourceID: plex.id, key: "provider:101") })
+        #expect(plexAlbum.representativeTrack == SourceItemRef(sourceID: plex.id, namespace: "ratingKey", remoteID: "2"))
         let plexTracks = try await library.tracks(LibraryQuery(scope: plexAlbum.scope))
         #expect(plexTracks.map(\.reference.remoteID) == ["2"])
         let plexTrack = try #require(plexTracks.first)
@@ -82,11 +83,13 @@ struct LibraryScanTests {
         try await library.setText(plexTrack, field: .album, change: .inherit)
         #expect(try await library.tracks(LibraryQuery(scope: plexAlbum.scope)).map(\.reference.remoteID) == ["2"])
         let plexArtist = try #require(artists.first { $0.scope == .artist(sourceID: plex.id, key: "provider:200") })
+        #expect(plexArtist.representativeTrack == SourceItemRef(sourceID: plex.id, namespace: "ratingKey", remoteID: "1"))
         #expect(try await library.tracks(LibraryQuery(scope: plexArtist.scope, search: "Song 2")).map(\.reference.remoteID) == ["2"])
         let localAlbum = try #require(albums.first {
             guard $0.source == local.name, case let .album(album) = $0.summary else { return false }
             return album.trackCount == 2
         })
+        #expect(localAlbum.representativeTrack == SourceItemRef(sourceID: local.id, namespace: "file", remoteID: "One/First.flac"))
         #expect(try await library.tracks(LibraryQuery(scope: localAlbum.scope)).map(\.reference.remoteID)
             == ["One/First.flac", "One/Second.flac"])
 
@@ -385,6 +388,45 @@ struct LibraryScanTests {
         try checkAvailability("missing")
         try await scan(scopes: ["1", "2"])
         try checkAvailability("available")
+    }
+
+    @Test func collectionsPreferAvailableRepresentativeTracksAndMatchArtistNamesAccurately() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let schema = try #require(Bundle.main.url(forResource: "schema", withExtension: "sql"))
+        let library = try Library(directory: folder, schema: schema)
+        defer { try? library.pool.close() }
+
+        let appleMusic = Source(id: UUID(), kind: .appleMusic, name: "Apple Music")
+        try await library.save(appleMusic)
+        let first = SourceTrackSnapshot(
+            reference: .init(sourceID: appleMusic.id, namespace: "library", remoteID: "i.first"),
+            display: .init(title: "First", artists: ["Adele"], album: "21"),
+            providerRevision: nil,
+            metadataJSON: Data("{}".utf8)
+        )
+        let second = SourceTrackSnapshot(
+            reference: .init(sourceID: appleMusic.id, namespace: "library", remoteID: "i.second"),
+            display: .init(title: "Second", artists: ["Adele"], album: "21"),
+            providerRevision: nil,
+            metadataJSON: Data("{}".utf8)
+        )
+        try await library.scan(appleMusic, provider: ScanStub { _ in
+            .init(items: [first, second], explicitDeletions: [], nextCursor: nil, completion: .completeFullScope)
+        })
+        // Mark the first track as suspected_missing to verify representative track prefers an available track.
+        try await library.pool.write { db in
+            try db.execute(sql: "UPDATE source_track SET availability = 'suspected_missing' WHERE remote_id = 'i.first'")
+        }
+        let album = try #require(try await library.collections(.albums, search: "21", offset: 0).first)
+        let artist = try #require(try await library.collections(.artists, search: "Adele", offset: 0).first)
+        #expect(album.representativeTrack == second.reference)
+        #expect(artist.representativeTrack == second.reference)
+
+        #expect(AppleMusicSource.artistNameMatches("A-Lin", target: "a-lin"))
+        #expect(AppleMusicSource.artistNameMatches("Beyoncé", target: "Beyonce"))
+        #expect(AppleMusicSource.artistNameMatches("Ａ－Ｌｉｎ", target: "A-Lin"))
+        #expect(!AppleMusicSource.artistNameMatches("A Great Big World", target: "A Great Big World & Christina Aguilera"))
     }
 
 }

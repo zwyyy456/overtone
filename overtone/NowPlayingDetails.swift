@@ -3,7 +3,32 @@ import ImageIO
 import MusicKit
 import SwiftUI
 
-struct TrackCover: View {
+struct DefaultTrackCoverPlaceholder: View {
+    let points: CGFloat
+
+    var body: some View {
+        Image(systemName: "music.note")
+            .font(points >= 120 ? .system(size: points * 0.28, weight: .light) : (points > 60 ? .largeTitle : .body))
+            .foregroundStyle(.secondary.opacity(0.75))
+    }
+}
+
+private func filledArtworkSize(for artwork: MusicKit.Artwork, width: CGFloat, height: CGFloat) -> CGSize {
+    let targetW = max(width, 1)
+    let targetH = max(height, 1)
+    let maxW = CGFloat(artwork.maximumWidth)
+    let maxH = CGFloat(artwork.maximumHeight)
+    guard maxW > 0, maxH > 0 else { return CGSize(width: targetW, height: targetH) }
+    let scale = max(targetW / maxW, targetH / maxH)
+    return CGSize(width: maxW * scale, height: maxH * scale)
+}
+
+private nonisolated func loadArtworkThumbnail(_ url: URL) async -> CGImage? {
+    guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+    return CGImageSourceCreateImageAtIndex(source, 0, nil)
+}
+
+struct TrackCover<Placeholder: View>: View {
     @Environment(\.displayScale) private var displayScale
     @Environment(\.colorSchemeContrast) private var contrast
     let model: AppModel
@@ -15,12 +40,37 @@ struct TrackCover: View {
     var loadFromProvider = false
     var offersOnlineLookup = false
     var onTintChange: ((TrackArtwork.Tint?) -> Void)? = nil
+    private let placeholder: () -> Placeholder
     @State private var image: CGImage?
     @State private var musicArtwork: MusicKit.Artwork?
     @State private var tint: TrackArtwork.Tint?
     @State private var canLookUp = false
     @State private var coverAttempt = 0
     @State private var lookupStatus: LookupStatus?
+
+    init(
+        model: AppModel,
+        reference: SourceItemRef,
+        points: CGFloat,
+        cornerRadiusOverride: CGFloat? = nil,
+        fillContainer: Bool = false,
+        showsBorder: Bool = true,
+        loadFromProvider: Bool = false,
+        offersOnlineLookup: Bool = false,
+        onTintChange: ((TrackArtwork.Tint?) -> Void)? = nil,
+        @ViewBuilder placeholder: @escaping () -> Placeholder
+    ) {
+        self.model = model
+        self.reference = reference
+        self.points = points
+        self.cornerRadiusOverride = cornerRadiusOverride
+        self.fillContainer = fillContainer
+        self.showsBorder = showsBorder
+        self.loadFromProvider = loadFromProvider
+        self.offersOnlineLookup = offersOnlineLookup
+        self.onTintChange = onTintChange
+        self.placeholder = placeholder
+    }
 
     private enum LookupStatus {
         case searching
@@ -48,7 +98,7 @@ struct TrackCover: View {
         let pixels = Int((points * displayScale).rounded(.up))
         VStack(spacing: 8) {
             picture
-            if offersOnlineLookup, image == nil {
+            if offersOnlineLookup, image == nil, musicArtwork == nil {
                 switch lookupStatus {
                 case .searching:
                     ProgressView().controlSize(.small).accessibilityLabel("Looking Up Cover")
@@ -90,7 +140,7 @@ struct TrackCover: View {
             do {
                 let result = try await model.artwork(for: reference, pixels: pixels, loadFromProvider: loadFromProvider,
                                                      lookupOnline: online)
-                if let result, let loaded = await Self.loadThumbnail(result.url), !Task.isCancelled {
+                if let result, let loaded = await loadArtworkThumbnail(result.url), !Task.isCancelled {
                     image = loaded
                     tint = result.artwork.tint
                     onTintChange?(result.artwork.tint)
@@ -113,23 +163,18 @@ struct TrackCover: View {
 
     private var picture: some View {
         Group {
-            if let musicArtwork {
-                ArtworkImage(musicArtwork, width: points, height: points)
-            } else if let image {
-                Image(decorative: image, scale: displayScale)
-                    .resizable()
-                    .scaledToFill()
+            if fillContainer {
+                GeometryReader { geo in
+                    artworkContent(width: max(geo.size.width, 1), height: max(geo.size.height, 1))
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .clipped()
+                }
             } else {
-                Image(systemName: "music.note")
-                    .font(points >= 120 ? .system(size: points * 0.28, weight: .light) : (points > 60 ? .largeTitle : .body))
-                    .foregroundStyle(.secondary.opacity(0.75))
+                artworkContent(width: points, height: points)
+                    .frame(width: points, height: points)
+                    .clipped()
             }
         }
-        .frame(
-            width: fillContainer ? nil : points,
-            height: fillContainer ? nil : points
-        )
-        .frame(maxWidth: fillContainer ? .infinity : nil, maxHeight: fillContainer ? .infinity : nil)
         .background {
             if let tint, contrast == .standard {
                 Color(red: tint.red, green: tint.green, blue: tint.blue).opacity(0.28)
@@ -147,9 +192,21 @@ struct TrackCover: View {
         .accessibilityHidden(true)
     }
 
-    private nonisolated static func loadThumbnail(_ url: URL) async -> CGImage? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-        return CGImageSourceCreateImageAtIndex(source, 0, nil)
+    @ViewBuilder
+    private func artworkContent(width: CGFloat, height: CGFloat) -> some View {
+        if let musicArtwork {
+            let filled = filledArtworkSize(for: musicArtwork, width: width, height: height)
+            ZStack {
+                placeholder()
+                ArtworkImage(musicArtwork, width: filled.width, height: filled.height)
+            }
+        } else if let image {
+            Image(decorative: image, scale: displayScale)
+                .resizable()
+                .scaledToFill()
+        } else {
+            placeholder()
+        }
     }
 
     private static func tint(from color: CGColor?) -> TrackArtwork.Tint? {
@@ -157,6 +214,135 @@ struct TrackCover: View {
               let srgb = color.converted(to: CGColorSpace(name: CGColorSpace.sRGB)!, intent: .defaultIntent, options: nil),
               let components = srgb.components, components.count >= 3 else { return nil }
         return TrackArtwork.Tint(red: Double(components[0]), green: Double(components[1]), blue: Double(components[2]))
+    }
+}
+
+extension TrackCover where Placeholder == DefaultTrackCoverPlaceholder {
+    init(
+        model: AppModel,
+        reference: SourceItemRef,
+        points: CGFloat,
+        cornerRadiusOverride: CGFloat? = nil,
+        fillContainer: Bool = false,
+        showsBorder: Bool = true,
+        loadFromProvider: Bool = false,
+        offersOnlineLookup: Bool = false,
+        onTintChange: ((TrackArtwork.Tint?) -> Void)? = nil
+    ) {
+        self.init(
+            model: model,
+            reference: reference,
+            points: points,
+            cornerRadiusOverride: cornerRadiusOverride,
+            fillContainer: fillContainer,
+            showsBorder: showsBorder,
+            loadFromProvider: loadFromProvider,
+            offersOnlineLookup: offersOnlineLookup,
+            onTintChange: onTintChange
+        ) {
+            DefaultTrackCoverPlaceholder(points: points)
+        }
+    }
+}
+
+struct ArtistAvatar<Placeholder: View>: View {
+    @Environment(\.displayScale) private var displayScale
+    let model: AppModel
+    let scope: LibraryQuery.Scope
+    let name: String
+    let representativeTrack: SourceItemRef
+    let points: CGFloat
+    var loadFromProvider = true
+    private let placeholder: () -> Placeholder
+    @State private var image: CGImage?
+    @State private var musicArtwork: MusicKit.Artwork?
+
+    init(
+        model: AppModel,
+        scope: LibraryQuery.Scope,
+        name: String,
+        representativeTrack: SourceItemRef,
+        points: CGFloat,
+        loadFromProvider: Bool = true,
+        @ViewBuilder placeholder: @escaping () -> Placeholder
+    ) {
+        self.model = model
+        self.scope = scope
+        self.name = name
+        self.representativeTrack = representativeTrack
+        self.points = points
+        self.loadFromProvider = loadFromProvider
+        self.placeholder = placeholder
+    }
+
+    private struct Request: Equatable {
+        let scope: LibraryQuery.Scope
+        let name: String
+        let representativeTrack: SourceItemRef
+        let pixels: Int
+        let libraryRevision: Int
+        let artworkRevision: Int
+        let downloaded: Bool
+    }
+
+    var body: some View {
+        let pixels = Int((points * displayScale).rounded(.up))
+        ZStack {
+            if let musicArtwork {
+                let filled = filledArtworkSize(for: musicArtwork, width: points, height: points)
+                placeholder()
+                ArtworkImage(musicArtwork, width: filled.width, height: filled.height)
+            } else if let image {
+                Image(decorative: image, scale: displayScale)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                placeholder()
+            }
+        }
+        .frame(width: points, height: points)
+        .clipShape(Circle())
+        .accessibilityHidden(true)
+        .task(id: Request(
+            scope: scope,
+            name: name,
+            representativeTrack: representativeTrack,
+            pixels: pixels,
+            libraryRevision: model.revision,
+            artworkRevision: loadFromProvider ? 0 : model.artworkRevision,
+            downloaded: model.downloaded.contains(representativeTrack)
+        ), priority: .utility) {
+            image = nil
+            musicArtwork = nil
+            if loadFromProvider {
+                if let artistArtwork = await model.appleMusicArtistArtwork(
+                    for: scope,
+                    named: name,
+                    representativeTrack: representativeTrack
+                ), !Task.isCancelled {
+                    musicArtwork = artistArtwork
+                    return
+                }
+                if !Task.isCancelled,
+                   let trackArtwork = await model.appleMusicArtwork(for: representativeTrack),
+                   !Task.isCancelled {
+                    musicArtwork = trackArtwork
+                    return
+                }
+            }
+            guard !Task.isCancelled else { return }
+            do {
+                if let result = try await model.artwork(
+                    for: representativeTrack,
+                    pixels: pixels,
+                    loadFromProvider: loadFromProvider
+                ), let loaded = await loadArtworkThumbnail(result.url), !Task.isCancelled {
+                    image = loaded
+                }
+            } catch is CancellationError {
+            } catch {
+            }
+        }
     }
 }
 

@@ -32,7 +32,6 @@ struct ContentView: View {
     @State private var search = ""
     @State private var searchScope: SearchScope = .library
     @State private var isSearchPresented = false
-    @FocusState private var macSearchFocused: Bool
     @State private var isLoading = false
     @State private var showsPlaybackInspector = false
     @State private var inspectorPanel: PlaybackInspectorPanel = .queue
@@ -127,24 +126,6 @@ struct ContentView: View {
     }
 
     @ViewBuilder private var rootContent: some View {
-        #if os(macOS)
-        HStack(spacing: 0) {
-            NavigationSplitView {
-                sidebar
-            } detail: {
-                detailView
-            }
-            if showsPlaybackInspector {
-                Divider()
-                PlaybackInspector(model: model, panel: $inspectorPanel)
-                    .frame(width: 300)
-                    .background(.regularMaterial)
-                    .ignoresSafeArea(.container, edges: .top)
-                    .transition(.move(edge: .trailing))
-            }
-        }
-        .animation(.snappy(duration: 0.22), value: showsPlaybackInspector)
-        #else
         NavigationSplitView {
             sidebar
         } detail: {
@@ -154,6 +135,7 @@ struct ContentView: View {
             PlaybackInspector(model: model, panel: $inspectorPanel)
                 .inspectorColumnWidth(min: 260, ideal: 300, max: 380)
         }
+        #if !os(macOS)
         .fullScreenCover(isPresented: $showsNowPlaying) {
             NowPlayingDetails(model: model)
         }
@@ -162,9 +144,6 @@ struct ContentView: View {
 
     private var detailView: some View {
         VStack(spacing: 0) {
-            #if os(macOS)
-            macOSHeaderBar
-            #endif
             if hasAppleMusic && (!search.isEmpty || searchScope == .appleMusic) {
                 HStack {
                     Picker("Search Scope", selection: $searchScope) {
@@ -183,22 +162,18 @@ struct ContentView: View {
             library
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        #if !os(macOS)
         .navigationTitle(title)
         .searchable(text: $search, isPresented: $isSearchPresented, prompt: searchPrompt)
         .toolbar { detailToolbar }
-        #endif
         .onChange(of: search) {
             if search.isEmpty && searchScope == .appleMusic {
                 searchScope = .library
             }
         }
         .background {
-            #if os(macOS)
-            Button("") { macSearchFocused = true }
+            Button("") { isSearchPresented = true }
                 .keyboardShortcut("k")
                 .hidden()
-            #endif
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if model.playback.current != nil {
@@ -211,80 +186,6 @@ struct ContentView: View {
             }
         }
     }
-
-    #if os(macOS)
-    private var macOSHeaderBar: some View {
-        HStack(spacing: 12) {
-            if case let .collections(kind) = page, selectedCollection != nil {
-                Button {
-                    showCollection(nil)
-                } label: {
-                    Image(systemName: "chevron.backward")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(width: 28, height: 28)
-                }
-                .buttonStyle(.plain)
-                .overtoneGlass(in: Circle())
-                .accessibilityLabel(kind.title)
-            }
-
-            Text(title)
-                .font(.title3.weight(.bold))
-                .lineLimit(1)
-
-            Spacer(minLength: 12)
-
-            if case let .source(id) = page,
-               let source = model.sources.first(where: { $0.id == id }),
-               model.scanning == source.id {
-                Button("Cancel Scan", systemImage: "xmark.circle") { model.cancelScan() }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-            }
-
-            Menu {
-                moreMenuItems
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .frame(width: 32, height: 32)
-                    .contentShape(Circle())
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .overtoneGlass(in: Circle())
-            .help("More Actions")
-
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                TextField(searchPrompt, text: $search)
-                    .textFieldStyle(.plain)
-                    .focused($macSearchFocused)
-                if !search.isEmpty {
-                    Button {
-                        search = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Clear Search")
-                }
-            }
-            .padding(.horizontal, 12)
-            .frame(width: 240, height: 32)
-            .overtoneGlass(in: Capsule())
-        }
-        .padding(.horizontal, 18)
-        .padding(.top, 10)
-        .padding(.bottom, 10)
-    }
-    #endif
 
     @ViewBuilder private var moreMenuItems: some View {
         if case let .source(id) = page, let source = model.sources.first(where: { $0.id == id }) {
@@ -685,19 +586,32 @@ struct ContentView: View {
         return Button { showCollection(collection) } label: {
             VStack(alignment: .leading, spacing: 8) {
                 ZStack(alignment: .bottomTrailing) {
-                    ZStack {
-                        LinearGradient(colors: palette, startPoint: .topLeading, endPoint: .bottomTrailing)
-                        Image(systemName: "square.stack.fill")
-                            .font(.system(size: 42, weight: .light))
-                            .foregroundStyle(.white.opacity(0.65))
-                    }
-                    .aspectRatio(1, contentMode: .fit)
-                    .clipShape(.rect(cornerRadius: 12, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(.white.opacity(0.14), lineWidth: 0.5)
-                    }
-                    .shadow(color: .black.opacity(isHovered ? 0.22 : 0.12), radius: isHovered ? 12 : 6, y: 4)
+                    Color.clear
+                        .aspectRatio(1, contentMode: .fit)
+                        .overlay {
+                            TrackCover(
+                                model: model,
+                                reference: collection.representativeTrack,
+                                points: 196,
+                                cornerRadiusOverride: 12,
+                                fillContainer: true,
+                                showsBorder: false,
+                                loadFromProvider: true
+                            ) {
+                                ZStack {
+                                    LinearGradient(colors: palette, startPoint: .topLeading, endPoint: .bottomTrailing)
+                                    Image(systemName: "square.stack.fill")
+                                        .font(.system(size: 42, weight: .light))
+                                        .foregroundStyle(.white.opacity(0.65))
+                                }
+                            }
+                        }
+                        .clipShape(.rect(cornerRadius: 12, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(.white.opacity(0.14), lineWidth: 0.5)
+                        }
+                        .shadow(color: .black.opacity(isHovered ? 0.22 : 0.12), radius: isHovered ? 12 : 6, y: 4)
 
                     if isHovered {
                         Image(systemName: "play.fill")
@@ -750,16 +664,28 @@ struct ContentView: View {
 
         return Button { showCollection(collection) } label: {
             VStack(spacing: 10) {
-                ZStack {
-                    Circle()
-                        .fill(LinearGradient(colors: palette, startPoint: .topLeading, endPoint: .bottomTrailing))
-                        .frame(width: 108, height: 108)
-                        .shadow(color: .black.opacity(isHovered ? 0.22 : 0.12), radius: isHovered ? 10 : 6, y: 3)
-                        .scaleEffect(isHovered ? 1.03 : 1.0)
-                    Text(OvertoneTheme.initials(for: collection.title))
-                        .font(.title2.weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.92))
+                ArtistAvatar(
+                    model: model,
+                    scope: collection.scope,
+                    name: collection.title,
+                    representativeTrack: collection.representativeTrack,
+                    points: 108,
+                    loadFromProvider: true
+                ) {
+                    ZStack {
+                        Circle()
+                            .fill(LinearGradient(colors: palette, startPoint: .topLeading, endPoint: .bottomTrailing))
+                        Text(OvertoneTheme.initials(for: collection.title))
+                            .font(.title2.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.92))
+                    }
                 }
+                .overlay {
+                    Circle()
+                        .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+                }
+                .shadow(color: .black.opacity(isHovered ? 0.22 : 0.12), radius: isHovered ? 10 : 6, y: 3)
+                .scaleEffect(isHovered ? 1.03 : 1.0)
 
                 VStack(spacing: 4) {
                     Text(collection.title)

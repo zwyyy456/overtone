@@ -60,6 +60,68 @@ actor AppleMusicSource: MusicSourceProvider {
         return song
     }
 
+    static func artistArtwork(named name: String, representativeTrack: SourceItemRef) async throws -> Artwork? {
+        try authorized()
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        // 1. Check the local Apple Music library first (fast when artist artwork is already cached locally).
+        var libraryQuery = MusicLibraryRequest<Artist>()
+        libraryQuery.filter(matching: \.name, equalTo: trimmed)
+        libraryQuery.limit = 5
+        if let libraryArtists = try? await libraryQuery.response().items,
+           let matched = matchedArtist(in: libraryArtists, named: trimmed),
+           let artwork = matched.artwork {
+            return artwork
+        }
+        try Task.checkCancellation()
+
+        // 2. Resolve the catalog artist from the representative song to handle localized or homonymous names.
+        let descriptor = MusicKitItemDescriptor(reference: representativeTrack, musicItemID: representativeTrack.remoteID)
+        if let song = try? await Self.song(descriptor),
+           let detailed = try? await song.with([.artists], preferredSource: .catalog),
+           let artists = detailed.artists, !artists.isEmpty {
+            try Task.checkCancellation()
+            let candidate = matchedArtist(in: artists, named: trimmed) ?? (artists.count == 1 ? artists.first : nil)
+            if let candidate {
+                if let artwork = candidate.artwork { return artwork }
+                let resource = MusicCatalogResourceRequest<Artist>(matching: \.id, equalTo: candidate.id)
+                if let response = try? await resource.response(), let catalogArtist = response.items.first {
+                    return catalogArtist.artwork
+                }
+            }
+        }
+        try Task.checkCancellation()
+
+        // 3. Fall back to an exact-name catalog search for Artist.artwork.
+        var search = MusicCatalogSearchRequest(term: trimmed, types: [Artist.self])
+        search.limit = 5
+        let response = try await search.response()
+        try Task.checkCancellation()
+        guard let matched = matchedArtist(in: response.artists, named: trimmed) else { return nil }
+        if let artwork = matched.artwork { return artwork }
+        let resource = MusicCatalogResourceRequest<Artist>(matching: \.id, equalTo: matched.id)
+        let detailed = try await resource.response()
+        try Task.checkCancellation()
+        return detailed.items.first?.artwork
+    }
+
+    static func artistNameMatches(_ candidate: String, target: String) -> Bool {
+        if candidate.compare(target, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame {
+            return true
+        }
+        return normalizedArtistName(candidate) == normalizedArtistName(target)
+    }
+
+    private static func matchedArtist(in artists: MusicItemCollection<Artist>, named name: String) -> Artist? {
+        artists.first { artistNameMatches($0.name, target: name) }
+    }
+
+    private static func normalizedArtistName(_ name: String) -> String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+            .folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current)
+    }
+
     static func search(_ term: String, source: Source) async throws -> [LibraryTrack] {
         try authorized()
         var request = MusicCatalogSearchRequest(term: term, types: [Song.self])

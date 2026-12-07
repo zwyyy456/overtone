@@ -17,6 +17,7 @@ struct LibraryCollection: Identifiable, Sendable {
     let scope: LibraryQuery.Scope
     let source: String
     let summary: Summary
+    let representativeTrack: SourceItemRef
 
     var id: LibraryQuery.Scope { scope }
     var title: String {
@@ -54,29 +55,43 @@ extension Library {
         let field = kind == .albums ? "effective_album" : "effective_artist"
         return try await pool.read { db in
             try Row.fetchAll(db, sql: """
-                SELECT si.public_uuid AS source_id, si.display_name AS source_name, st.\(kind.keyColumn) AS key,
-                    min(st.\(field)) AS title,
-                    CASE WHEN min(st.effective_artist) = max(st.effective_artist) THEN min(st.effective_artist) END AS album_artist,
-                    count(*) AS track_count
-                FROM source_track st JOIN source_instance si ON si.id = st.source_instance_id
-                WHERE si.is_deleted = 0 AND st.\(kind.keyColumn) IS NOT NULL AND st.availability <> 'missing'
-                GROUP BY si.id, st.\(kind.keyColumn)
-                HAVING instr(lower(title), lower(?)) > 0
-                ORDER BY title COLLATE NOCASE, si.id, key
-                LIMIT ? OFFSET ?
+                WITH grouped AS (
+                    SELECT si.id AS source_row_id, si.public_uuid AS source_id, si.display_name AS source_name,
+                        st.\(kind.keyColumn) AS key,
+                        min(st.\(field)) AS title,
+                        CASE WHEN min(st.effective_artist) = max(st.effective_artist) THEN min(st.effective_artist) END AS album_artist,
+                        count(*) AS track_count,
+                        coalesce(min(CASE WHEN st.availability IN ('available', 'offline') THEN st.id END), min(st.id)) AS rep_track_id
+                    FROM source_track st JOIN source_instance si ON si.id = st.source_instance_id
+                    WHERE si.is_deleted = 0 AND st.\(kind.keyColumn) IS NOT NULL AND st.availability <> 'missing'
+                    GROUP BY si.id, st.\(kind.keyColumn)
+                    HAVING instr(lower(title), lower(?)) > 0
+                    ORDER BY title COLLATE NOCASE, si.id, key
+                    LIMIT ? OFFSET ?
+                )
+                SELECT g.source_id, g.source_name, g.key, g.title, g.album_artist, g.track_count,
+                    rep.remote_namespace AS rep_namespace, rep.remote_id AS rep_remote_id
+                FROM grouped g
+                JOIN source_track rep ON rep.id = g.rep_track_id
+                ORDER BY g.title COLLATE NOCASE, g.source_row_id, g.key
                 """, arguments: [search.trimmingCharacters(in: .whitespacesAndNewlines), Self.pageSize, offset]).map { row in
                     let sourceID: UUID = row["source_id"]
                     let key: String = row["key"]
                     let title: String = row["title"]
                     let id = sourceID.uuidString + ":" + key
+                    let representativeTrack = SourceItemRef(sourceID: sourceID,
+                                                            namespace: row["rep_namespace"],
+                                                            remoteID: row["rep_remote_id"])
                     switch kind {
                     case .albums:
                         let artists = (row["album_artist"] as String?).flatMap { $0.isEmpty ? nil : [$0] } ?? []
                         return LibraryCollection(scope: .album(sourceID: sourceID, key: key), source: row["source_name"],
-                            summary: .album(UnifiedAlbum(id: id, title: title, albumArtists: artists, trackCount: row["track_count"])))
+                            summary: .album(UnifiedAlbum(id: id, title: title, albumArtists: artists, trackCount: row["track_count"])),
+                            representativeTrack: representativeTrack)
                     case .artists:
                         return LibraryCollection(scope: .artist(sourceID: sourceID, key: key), source: row["source_name"],
-                            summary: .artist(UnifiedArtist(id: id, name: title)))
+                            summary: .artist(UnifiedArtist(id: id, name: title)),
+                            representativeTrack: representativeTrack)
                     }
                 }
         }

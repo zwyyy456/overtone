@@ -13,9 +13,6 @@ struct OvertoneApp: App {
             ContentView(model: model)
                 .task { await model.start() }
         }
-        #if os(macOS)
-        .windowStyle(.hiddenTitleBar)
-        #endif
         .onChange(of: scenePhase, initial: true) {
             if scenePhase == .background { model.checkpointPlaybackQueue() }
             #if os(iOS)
